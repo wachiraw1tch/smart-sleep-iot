@@ -36,6 +36,7 @@ uint8_t rateSpot = 0, rateCount = 0;
 uint32_t lastBeatMs = 0;
 int beatAvg = 0;
 long lastIr = 0;
+uint32_t lastFingerMs = 0;   // เห็นนิ้วครั้งล่าสุดเมื่อไหร่ (ใช้ hysteresis 3 วิ)
 
 // ---------------- การขยับ (MPU6050) ----------------
 float moveSum = 0, moveMax = 0;
@@ -105,7 +106,9 @@ void resetBpm() {
 void sampleHeart() {
     if (!maxOk) return;
     long ir = pulse.getIR();
+    if (ir == 0) return;          // IR = 0 = อ่าน I2C พลาด (ไม่ใช่ "ไม่มีนิ้ว") -> ข้าม ไม่ส่งเข้าอัลกอริทึม
     lastIr = ir;
+    if (ir > FINGER_IR_THRESHOLD) lastFingerMs = millis();
     if (checkForBeat(ir)) {                       // อัลกอริทึม PBA ของ SparkFun
         uint32_t now = millis();
         uint32_t delta = now - lastBeatMs;
@@ -286,8 +289,9 @@ void loop() {
     checkSensors();
 
     // ---- สร้างข้อความ ----
-    bool finger = maxOk && lastIr > FINGER_IR_THRESHOLD;
-    if (!finger || millis() - lastBeatMs > 3000) resetBpm();   // ไม่มีนิ้ว/จับจังหวะไม่ได้ -> ไม่ส่งค่าเก่า
+    // มีนิ้ว = เห็นนิ้วภายใน 3 วิล่าสุด (อ่านพลาดชั่วขณะไม่ทำให้ "นิ้วหาย")
+    bool finger = maxOk && lastFingerMs && millis() - lastFingerMs < 3000;
+    if (!finger || millis() - lastBeatMs > 5000) resetBpm();   // ไม่มีนิ้ว/จับจังหวะไม่ได้นาน -> ไม่ส่งค่าเก่า
 
     NodeDataPacket pkt = {};
     pkt.type = PKT_NODE_DATA;

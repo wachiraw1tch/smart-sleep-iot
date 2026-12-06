@@ -11,6 +11,8 @@ type Row = {
   device_ts: string | null;
   node_id: number;
   simulated: boolean | null;
+  max_ok: boolean | null;
+  mpu_ok: boolean | null;
   hr: number | null;
   finger: boolean | null;
   move_avg: number | null;
@@ -44,8 +46,10 @@ export function summarize(rows: Row[]) {
   let awakenings = 0;
   for (let i = 1; i < asleep.length; i++) if (t(asleep[i]) - t(asleep[i - 1]) > 5 * 60_000) awakenings++;
 
-  const hrs = asleep.map((r) => r.hr ?? 0).filter((h) => h > 0);
-  const moves = asleep.map((r) => r.move_avg ?? 0);
+  // ข้ามค่าจากเซนเซอร์ที่รายงานว่าเสีย/อ่านพลาด (hr = 0 = ไม่มีค่า, mpu_ok = false = การขยับเชื่อไม่ได้)
+  const hrs = asleep.filter((r) => r.max_ok !== false).map((r) => r.hr ?? 0).filter((h) => h > 0);
+  const goodMove = asleep.filter((r) => r.mpu_ok !== false && r.move_avg != null);
+  const moves = goodMove.map((r) => r.move_avg as number);
   const env = rows.filter((r) => t(r) >= start && t(r) <= end);
   const temps = env.map((r) => r.temp).filter((x): x is number => x != null);
   const hums = env.map((r) => r.hum).filter((x): x is number => x != null);
@@ -76,7 +80,11 @@ export function summarize(rows: Row[]) {
     hr_min: hrs.length ? Math.min(...hrs) : null,
     hr_max: hrs.length ? Math.max(...hrs) : null,
     movement_avg: round(avg(moves), 3),
-    movement_events: asleep.filter((r) => (r.move_max ?? 0) > MOVE_EVENT).length,
+    movement_events: goodMove.filter((r) => (r.move_max ?? 0) > MOVE_EVENT).length,
+    data_quality: {
+      hr_valid_pct: round((100 * hrs.length) / asleep.length, 0),
+      movement_valid_pct: round((100 * goodMove.length) / asleep.length, 0),
+    },
     temp_avg: round(avg(temps)),
     temp_max: temps.length ? Math.max(...temps) : null,
     hum_avg: round(avg(hums), 0),
@@ -97,7 +105,7 @@ async function askGemini(stats: object, currentFan: number) {
 ${JSON.stringify(stats)}
 
 ความหมาย: movement = แรงขยับตัว (m/s^2, ยิ่งมากยิ่งกระสับกระส่าย), awakenings = จำนวนครั้งที่หลุดจากเซนเซอร์เกิน 5 นาที,
-noise_events = เสียงดังกระทันหัน, temp = อุณหภูมิห้อง (°C), fan_level = ความแรงพัดลม 0-100% ที่ใช้คืนนี้ (ตอนนี้ตั้งไว้ ${currentFan}%)
+noise_events = เสียงดังกระทันหัน, data_quality = % ของเวลานอนที่เซนเซอร์อ่านค่าได้จริง (ถ้าต่ำ ให้ระบุในสรุปว่าข้อมูลส่วนนั้นไม่ครบ), temp = อุณหภูมิห้อง (°C), fan_level = ความแรงพัดลม 0-100% ที่ใช้คืนนี้ (ตอนนี้ตั้งไว้ ${currentFan}%)
 
 ให้ตอบเป็น JSON:
 - score: คะแนนคุณภาพการนอน 0-100
@@ -157,7 +165,7 @@ export async function analyzeNight(trigger: string, force = false) {
   for (let from = 0; ; from += 1000) {          // Supabase คืนครั้งละไม่เกิน 1000 แถว
     const { data, error } = await db()
       .from("telemetry")
-      .select("received_at,device_ts,node_id,simulated,hr,finger,move_avg,move_max,temp,hum,light,noise_avg,noise_max,fan_level")
+      .select("received_at,device_ts,node_id,simulated,max_ok,mpu_ok,hr,finger,move_avg,move_max,temp,hum,light,noise_avg,noise_max,fan_level")
       .gte("received_at", since)
       .order("received_at")
       .range(from, from + 999);
