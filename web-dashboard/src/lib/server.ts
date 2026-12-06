@@ -24,6 +24,18 @@ export function isDevice(req: Request): boolean {
   return !!token && header === `Bearer ${token}`;
 }
 
+// CORS: ให้ dashboard ของเพื่อน (คนละโดเมน) เรียก /api/control และ /api/data จากเบราว์เซอร์ได้
+export const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+};
+
+export function withCors(res: Response): Response {
+  for (const [k, v] of Object.entries(CORS_HEADERS)) res.headers.set(k, v);
+  return res;
+}
+
 export function unauthorized() {
   return Response.json({ error: "unauthorized" }, { status: 401 });
 }

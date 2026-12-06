@@ -1,11 +1,19 @@
 // POST /api/control — ปุ่มบนเว็บ (ของเราหรือของเพื่อน)
 // body: { action: "stop" | "resume" | "mode" | "fan_level" | "wake" | "rating", value?: ... }
-import { db, nightDateFor } from "@/lib/server";
+import { db, nightDateFor, withCors, CORS_HEADERS, notify } from "@/lib/server";
 import { analyzeNight } from "@/lib/analyze";
 
 export const maxDuration = 60;
 
+export function OPTIONS() {
+  return new Response(null, { status: 204, headers: CORS_HEADERS });
+}
+
 export async function POST(req: Request) {
+  return withCors(await handle(req));
+}
+
+async function handle(req: Request): Promise<Response> {
   const { action, value } = (await req.json().catch(() => ({}))) as { action?: string; value?: unknown };
   const s = db();
   const now = new Date().toISOString();
@@ -13,10 +21,11 @@ export async function POST(req: Request) {
   switch (action) {
     case "stop":
     case "resume": {
-      // ตัวนับเพิ่มขึ้น 1 -> gateway เห็นเลขใหม่แล้วทำตาม (กันสั่งซ้ำ)
+      // เลขลำดับคำสั่งเดียวกัน: กดครั้งใหม่ = (ค่าที่มากกว่าของสองช่อง) + 1 แล้วเขียนลงช่องของคำสั่งนั้น
+      // gateway ดูว่าช่องไหนมีเลขมากกว่า = คำสั่งล่าสุด -> ไม่สับสนแม้กดหยุด+เปิดในช่วง 5 วิเดียวกัน
       const col = action === "stop" ? "stop_cmd" : "resume_cmd";
-      const { data } = await s.from("settings").select(col).eq("id", 1).single();
-      const next = ((data as Record<string, number> | null)?.[col] ?? 0) + 1;
+      const { data } = await s.from("settings").select("stop_cmd,resume_cmd").eq("id", 1).single();
+      const next = Math.max(data?.stop_cmd ?? 0, data?.resume_cmd ?? 0) + 1;
       await s.from("settings").update({ [col]: next, updated_at: now }).eq("id", 1);
       return Response.json({ ok: true, [col]: next });
     }
@@ -41,6 +50,10 @@ export async function POST(req: Request) {
       if (!(rating >= 1 && rating <= 5)) return Response.json({ error: "rating 1-5" }, { status: 400 });
       await s.from("user_ratings").upsert({ night_date: nightDateFor(new Date()), rating });
       return Response.json({ ok: true });
+    }
+    case "test_alert": {
+      const sent = await notify("✅ Smart Sleep: ทดสอบการแจ้งเตือน — ระบบแจ้งเตือนทำงานปกติ");
+      return Response.json({ ok: sent, sent });
     }
     default:
       return Response.json({ error: "unknown action" }, { status: 400 });

@@ -130,10 +130,17 @@ void sampleMotion() {
     float mag = sqrtf(a.acceleration.x * a.acceleration.x +
                       a.acceleration.y * a.acceleration.y +
                       a.acceleration.z * a.acceleration.z);
-    if (mag < 0.01f) {        // 0 ทุกแกน = MPU รีเซ็ต/หลุด -> ให้ checkSensors กู้คืน
-        mpuOk = false;
+    // 0 ทุกแกน = อ่านพลาด (สายกระตุก) — พลาดครั้งเดียวไม่ถือว่าเสีย ข้ามค่านั้นไป
+    // พลาดติดกัน 10 ครั้ง (~0.2 วิ) ถึงถือว่า MPU หลุดจริง -> ให้ checkSensors กู้บัส
+    static uint8_t zeroStreak = 0;
+    if (mag < 0.01f) {
+        if (++zeroStreak >= 10) {
+            mpuOk = false;
+            zeroStreak = 0;
+        }
         return;
     }
+    zeroStreak = 0;
     // MPU แต่ละตัวอ่านแรงโน้มถ่วงคลาดจาก 9.81 ได้ (ตัวนี้ได้ ~10.5) -> ใช้ค่าเฉลี่ยเคลื่อนที่ช้า ๆ เป็นฐานแทน
     // (time constant ~2 วิ) การขยับคือส่วนที่ต่างจากฐาน -> วางนิ่งได้ ~0 ไม่ว่าเซนเซอร์จะวางเอียงแค่ไหน
     static float baseline = 0;

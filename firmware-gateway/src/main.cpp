@@ -26,6 +26,7 @@
 
 #include "config.h"
 #include "sleep_protocol.h"
+#include "cloud_ca.h"          // root CA ของ Vercel (สาธารณะ) ใช้ตรวจ certificate — E5
 #if __has_include("secrets.h")
 #include "secrets.h"
 #else
@@ -104,6 +105,7 @@ uint16_t recHead = 0, recCount = 0;
 uint32_t recDropped = 0;
 bool cloudOnline = false;
 uint32_t uploadOk = 0, uploadFail = 0;
+uint32_t uploadRetryAt = 0;            // ส่งไม่ผ่าน -> รอ 15 วิ ค่อยลองใหม่ (ไม่ยิง server ถี่)
 
 DHT dht(PIN_DHT, DHT11);
 ThreeWire rtcWire(PIN_RTC_DAT, PIN_RTC_CLK, PIN_RTC_RST);
@@ -508,6 +510,7 @@ void uploadBuffered() {
         } else {
             uploadFail++;
             cloudOnline = false;
+            uploadRetryAt = millis() + 15000;
             Serial.printf("[CLOUD] upload failed (%d), keep %u records\n", code, recCount);
             return;
         }
@@ -523,19 +526,26 @@ void pollSettings() {
     manualMode = doc["mode"] == "manual";
     manualFanLevel = constrain((int)(doc["fan_level"] | 0), 0, 100);
     aiFanLevel = constrain((int)(doc["ai_fan_level"] | DEFAULT_AI_FAN_LEVEL), 0, 100);
+    // stop_cmd / resume_cmd ใช้เลขลำดับร่วมกัน: ช่องที่เลขมากกว่า = คำสั่งล่าสุดจากเว็บ
     uint32_t stopCmd = doc["stop_cmd"] | 0;
     uint32_t resumeCmd = doc["resume_cmd"] | 0;
-    static uint32_t lastResume = 0;
-    if (stopCmd > lastStopCmd) {                       // เว็บกดหยุดพัดลม
-        lastStopCmd = stopCmd;
-        fanStopped = true;
-        applyFan(0);
-        Serial.println("[CLOUD] web STOP fan");
+    uint32_t latest = max(stopCmd, resumeCmd);
+    static bool synced = false;
+    if (!synced) {                                     // อ่านครั้งแรกหลังบูต: จำเลขไว้เฉย ๆ ไม่ทำตามคำสั่งเก่า
+        synced = true;
+        lastStopCmd = latest;
+        return;
     }
-    if (resumeCmd > lastResume) {
-        lastResume = resumeCmd;
-        fanStopped = false;
-        Serial.println("[CLOUD] web RESUME fan");
+    if (latest > lastStopCmd) {
+        lastStopCmd = latest;
+        if (stopCmd > resumeCmd) {
+            fanStopped = true;
+            applyFan(0);
+            Serial.println("[CLOUD] web STOP fan");
+        } else {
+            fanStopped = false;
+            Serial.println("[CLOUD] web RESUME fan");
+        }
     }
 }
 
@@ -627,7 +637,7 @@ void TaskCloud(void *) {
         }
 
         if (wifiUp && cloudEnabled()) {
-            uploadBuffered();
+            if ((int32_t)(millis() - uploadRetryAt) >= 0) uploadBuffered();
             if (wakePending) {                            // ส่ง "ตื่นแล้ว" -> server เรียก AI วิเคราะห์ทั้งคืน
                 String body = String("{\"ts\":") + pendingWake.ts + "}";
                 int code = httpsRequest("POST", "/api/wake", body, nullptr);

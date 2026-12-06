@@ -17,5 +17,3 @@
 // รหัสผ่านอัปโหลด OTA (E6) — ต้องตรงกับ environment variable OTA_PASSWORD ตอนสั่ง pio run -e ota
 #define OTA_PASSWORD "CHANGE_ME_OTA"
 
-// Root CA ของโดเมน CLOUD_BASE_URL (PEM) — ใช้ตรวจว่าคุยกับเซิร์ฟเวอร์ตัวจริง (ห้าม setInsecure)
-static const char CLOUD_CA_PEM[] = "";

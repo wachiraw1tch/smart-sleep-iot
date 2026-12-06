@@ -1,6 +1,10 @@
 // GET /api/data — ข้อมูลสำหรับหน้าดูข้อมูล: แถวล่าสุด, สถานะ gateway, metrics, รายงาน AI
 import { connection } from "next/server";
-import { db } from "@/lib/server";
+import { db, withCors, CORS_HEADERS } from "@/lib/server";
+
+export function OPTIONS() {
+  return new Response(null, { status: 204, headers: CORS_HEADERS });
+}
 
 export async function GET() {
   await connection(); // อ่านฐานข้อมูลทุกครั้งที่มีคนขอ ไม่ prerender
@@ -27,7 +31,7 @@ export async function GET() {
       }
     : null;
 
-  return Response.json({
+  return withCors(Response.json({
     latest: latest.data ?? [],
     status: status.data ?? [],
     settings: settings.data,
@@ -35,5 +39,5 @@ export async function GET() {
     ratings: ratings.data ?? [],
     latency,
     error: latest.error?.message ?? null,
-  });
+  }));
 }
