@@ -1,0 +1,198 @@
+// =====================================================================
+// AI หลังตื่น (M4): สรุปสถิติทั้งคืน -> Gemini -> คะแนน/สรุป/ระดับพัดลมคืนถัดไป
+//   -> บันทึก sleep_reports + ตั้ง settings.ai_fan_level (gateway ใช้คืนถัดไป = closed loop)
+//   -> ส่งสรุปเข้า Discord (M6)
+// =====================================================================
+import "server-only";
+import { db, notify, nightDateFor } from "./server";
+
+type Row = {
+  received_at: string;
+  device_ts: string | null;
+  node_id: number;
+  simulated: boolean | null;
+  hr: number | null;
+  finger: boolean | null;
+  move_avg: number | null;
+  move_max: number | null;
+  temp: number | null;
+  hum: number | null;
+  light: number | null;
+  noise_avg: number | null;
+  noise_max: number | null;
+  fan_level: number | null;
+};
+
+const MOVE_EVENT = 0.5;   // m/s^2: ขยับตัวชัดเจน
+const NOISE_EVENT = 600;  // peak-to-peak: เสียงดังกระทันหัน
+
+const avg = (a: number[]) => (a.length ? a.reduce((s, x) => s + x, 0) / a.length : null);
+const round = (x: number | null, d = 1) => (x == null ? null : Math.round(x * 10 ** d) / 10 ** d);
+
+// สรุปสถิติจากข้อมูลดิบ 14 ชม. ล่าสุด (เฉพาะช่วงที่มีคนนอน = finger)
+export function summarize(rows: Row[]) {
+  const real = rows.filter((r) => !r.simulated && r.node_id !== 0);
+  const asleep = real.filter((r) => r.finger);
+  if (asleep.length < 10) return null;
+
+  const t = (r: Row) => new Date(r.device_ts ?? r.received_at).getTime();
+  asleep.sort((a, b) => t(a) - t(b));
+  const start = t(asleep[0]);
+  const end = t(asleep[asleep.length - 1]);
+
+  // ช่วงที่ "หลุดจากเซนเซอร์" เกิน 5 นาที = ตื่น/ลุกจากเตียง
+  let awakenings = 0;
+  for (let i = 1; i < asleep.length; i++) if (t(asleep[i]) - t(asleep[i - 1]) > 5 * 60_000) awakenings++;
+
+  const hrs = asleep.map((r) => r.hr ?? 0).filter((h) => h > 0);
+  const moves = asleep.map((r) => r.move_avg ?? 0);
+  const env = rows.filter((r) => t(r) >= start && t(r) <= end);
+  const temps = env.map((r) => r.temp).filter((x): x is number => x != null);
+  const hums = env.map((r) => r.hum).filter((x): x is number => x != null);
+
+  // ชั่วโมงละ: การขยับเฉลี่ย (ให้ AI เห็นช่วงกระสับกระส่าย)
+  const hourly: Record<string, { move: number | null; hr: number | null; temp: number | null; noise: number | null }> = {};
+  for (const r of env) {
+    const h = new Date(t(r) + 7 * 3600_000).toISOString().slice(11, 13) + ":00";
+    (hourly[h] ??= { move: 0, hr: 0, temp: 0, noise: 0 });
+  }
+  for (const h of Object.keys(hourly)) {
+    const inH = env.filter((r) => new Date(t(r) + 7 * 3600_000).toISOString().slice(11, 13) + ":00" === h);
+    hourly[h] = {
+      move: round(avg(inH.map((r) => r.move_avg ?? 0)), 3),
+      hr: round(avg(inH.map((r) => r.hr ?? 0).filter((x) => x > 0)), 0),
+      temp: round(avg(inH.map((r) => r.temp).filter((x): x is number => x != null))),
+      noise: round(avg(inH.map((r) => r.noise_avg ?? 0)), 0),
+    };
+  }
+
+  return {
+    bed_time_th: new Date(start + 7 * 3600_000).toISOString().slice(11, 16),
+    wake_time_th: new Date(end + 7 * 3600_000).toISOString().slice(11, 16),
+    hours_in_bed: round((end - start) / 3600_000, 2),
+    samples: asleep.length,
+    awakenings,
+    hr_avg: round(avg(hrs), 0),
+    hr_min: hrs.length ? Math.min(...hrs) : null,
+    hr_max: hrs.length ? Math.max(...hrs) : null,
+    movement_avg: round(avg(moves), 3),
+    movement_events: asleep.filter((r) => (r.move_max ?? 0) > MOVE_EVENT).length,
+    temp_avg: round(avg(temps)),
+    temp_max: temps.length ? Math.max(...temps) : null,
+    hum_avg: round(avg(hums), 0),
+    light_avg: round(avg(env.map((r) => r.light ?? 0)), 0),
+    noise_events: env.filter((r) => (r.noise_max ?? 0) > NOISE_EVENT).length,
+    fan_level_avg: round(avg(env.map((r) => r.fan_level ?? 0)), 0),
+    hourly,
+  };
+}
+
+async function askGemini(stats: object, currentFan: number) {
+  const key = process.env.GEMINI_API_KEY;
+  const model = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+  if (!key) throw new Error("Missing GEMINI_API_KEY");
+
+  const prompt = `คุณเป็นผู้ช่วยวิเคราะห์คุณภาพการนอนจากข้อมูลเซนเซอร์ IoT ในห้องนอน
+ข้อมูลสรุปของคืนที่ผ่านมา (JSON):
+${JSON.stringify(stats)}
+
+ความหมาย: movement = แรงขยับตัว (m/s^2, ยิ่งมากยิ่งกระสับกระส่าย), awakenings = จำนวนครั้งที่หลุดจากเซนเซอร์เกิน 5 นาที,
+noise_events = เสียงดังกระทันหัน, temp = อุณหภูมิห้อง (°C), fan_level = ความแรงพัดลม 0-100% ที่ใช้คืนนี้ (ตอนนี้ตั้งไว้ ${currentFan}%)
+
+ให้ตอบเป็น JSON:
+- score: คะแนนคุณภาพการนอน 0-100
+- summary: สรุปภาษาไทย 2-3 ประโยค อ้างตัวเลขจริงจากข้อมูล
+- advice: คำแนะนำภาษาไทย 1-2 ข้อ
+- fan_level_next_night: ระดับพัดลมที่ควรใช้คืนถัดไป 0-100 โดยพิจารณาอุณหภูมิ ความชื้น และการขยับตัวในช่วงที่อากาศร้อน
+- fan_reason: เหตุผลสั้น ๆ ภาษาไทยที่เลือกระดับพัดลมนี้`;
+
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+    body: JSON.stringify({
+      contents: [{ role: "user", parts: [{ text: prompt }] }],
+      generationConfig: {
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: "OBJECT",
+          properties: {
+            score: { type: "INTEGER" },
+            summary: { type: "STRING" },
+            advice: { type: "STRING" },
+            fan_level_next_night: { type: "INTEGER" },
+            fan_reason: { type: "STRING" },
+          },
+          required: ["score", "summary", "advice", "fan_level_next_night", "fan_reason"],
+        },
+      },
+    }),
+  });
+  if (!res.ok) throw new Error(`Gemini ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  const data = await res.json();
+  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (!text) throw new Error("Gemini returned no text");
+  const out = JSON.parse(text);
+  return {
+    model,
+    score: Math.max(0, Math.min(100, Math.round(out.score))),
+    summary: String(out.summary),
+    advice: String(out.advice),
+    fan: Math.max(0, Math.min(100, Math.round(out.fan_level_next_night))),
+    fanReason: String(out.fan_reason),
+  };
+}
+
+// trigger: "button" (กดค้างที่ gateway), "web" (ปุ่มบนเว็บ), "cron" (สำรอง 14:00)
+export async function analyzeNight(trigger: string, force = false) {
+  const now = new Date();
+  const night = nightDateFor(now);
+
+  if (!force) {
+    const { data: existing } = await db().from("sleep_reports").select("id").eq("night_date", night).maybeSingle();
+    if (existing) return { skipped: true, reason: "already analyzed", night };
+  }
+
+  const since = new Date(now.getTime() - 14 * 3600_000).toISOString();
+  const rows: Row[] = [];
+  for (let from = 0; ; from += 1000) {          // Supabase คืนครั้งละไม่เกิน 1000 แถว
+    const { data, error } = await db()
+      .from("telemetry")
+      .select("received_at,device_ts,node_id,simulated,hr,finger,move_avg,move_max,temp,hum,light,noise_avg,noise_max,fan_level")
+      .gte("received_at", since)
+      .order("received_at")
+      .range(from, from + 999);
+    if (error) throw error;
+    rows.push(...(data as Row[]));
+    if (!data || data.length < 1000) break;
+  }
+
+  const stats = summarize(rows);
+  if (!stats) return { skipped: true, reason: "not enough sleep data", night, rows: rows.length };
+
+  const { data: settings } = await db().from("settings").select("ai_fan_level").eq("id", 1).single();
+  const ai = await askGemini(stats, settings?.ai_fan_level ?? 50);
+
+  await db().from("sleep_reports").upsert(
+    {
+      night_date: night,
+      trigger,
+      score: ai.score,
+      summary: ai.summary,
+      advice: `${ai.advice}\nพัดลมคืนถัดไป ${ai.fan}%: ${ai.fanReason}`,
+      fan_level_next_night: ai.fan,
+      stats,
+      model: ai.model,
+    },
+    { onConflict: "night_date" },
+  );
+  // closed loop: ค่าที่ AI ตัดสินใจถูกนำไปใช้คุมพัดลมจริงคืนถัดไป
+  await db().from("settings").update({ ai_fan_level: ai.fan, updated_at: now.toISOString() }).eq("id", 1);
+
+  await notify(
+    `🌙 **สรุปการนอนคืน ${night}** — คะแนน **${ai.score}/100**\n` +
+      `นอน ${stats.bed_time_th}–${stats.wake_time_th} (${stats.hours_in_bed} ชม.), ตื่นกลางดึก ${stats.awakenings} ครั้ง, หัวใจเฉลี่ย ${stats.hr_avg ?? "-"} BPM, ห้อง ${stats.temp_avg ?? "-"}°C\n` +
+      `${ai.summary}\n💡 ${ai.advice}\n🌀 พัดลมคืนนี้ตั้งเป็น ${ai.fan}% — ${ai.fanReason}`,
+  );
+
+  return { night, score: ai.score, fan: ai.fan, summary: ai.summary };
+}
