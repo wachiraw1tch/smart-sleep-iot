@@ -38,6 +38,29 @@ function HourlyBars({ hourly, k, unit, digits = 0 }: { hourly: NonNullable<Sleep
   );
 }
 
+function qualityColor(p: number) {
+  if (p >= 80) return "#9bd1a0";
+  if (p >= 50) return "#f0b35a";
+  return "#ef8a7b";
+}
+
+function QualityBar({ label, pct }: { label: string; pct: number | undefined }) {
+  const p = pct === undefined || pct === null ? null : Math.max(0, Math.min(100, Math.round(pct)));
+  return (
+    <div>
+      <div className="flex items-baseline justify-between text-sm">
+        <span className="text-[#cfc7b8]">{label}</span>
+        <span className="font-medium tabular-nums" style={{ color: p === null ? "#6d675c" : qualityColor(p) }}>
+          {p === null ? "--" : `${p}% of sleep time`}
+        </span>
+      </div>
+      <div className="mt-2 h-2 rounded-full bg-[#2a2823]">
+        {p !== null && <div className="h-2 rounded-full" style={{ width: `${p}%`, background: qualityColor(p) }} />}
+      </div>
+    </div>
+  );
+}
+
 export default function ReportPage() {
   const [reports, setReports] = useState<SleepReport[] | null>(null);
   const [ratings, setRatings] = useState<Record<string, number>>({});
@@ -142,7 +165,7 @@ export default function ReportPage() {
               ["In bed", `${s.bed_time_th ?? "--"} – ${s.wake_time_th ?? "--"}`, s.hours_in_bed != null ? `${s.hours_in_bed.toFixed(1)} h` : ""],
               ["Woke up", `${fmt(s.awakenings)}`, "times during the night"],
               ["Heart rate", `${fmt(s.hr_avg)}`, `BPM avg · ${fmt(s.hr_min)}–${fmt(s.hr_max)}`],
-              ["Room", `${fmt(s.temp_avg, 1)}°C`, `max ${fmt(s.temp_max, 1)}°C · ${fmt(s.hum_avg)}% RH`],
+              ["Room", `${fmt(s.temp_avg, 1)}°C`, `max ${fmt(s.temp_max, 1)}°C · ${fmt(s.hum_avg)}% RH · ${fmt(s.brightness_pct_avg)}% bright`],
             ].map(([label, value, sub]) => (
               <div key={label} className="py-6 md:px-6 md:first:pl-0 md:last:pr-0">
                 <div className="text-sm font-medium">{label}</div>
@@ -150,6 +173,26 @@ export default function ReportPage() {
                 <div className="mt-1 text-sm text-[#b3ab9c]">{sub}</div>
               </div>
             ))}
+          </section>
+
+          <section className="mt-12">
+            <SectionTitle
+              title="Data quality"
+              right={
+                s.sleep_start_source === "button" ? (
+                  <span className="text-[#9bd1a0]">Sleep period from the Start sleep button ✓</span>
+                ) : s.sleep_start_source === "auto" ? (
+                  <span className="text-[#f0b35a]">Sleep period guessed by the system</span>
+                ) : undefined
+              }
+            />
+            <div className="mt-5 grid gap-x-12 gap-y-5 md:grid-cols-2">
+              <QualityBar label="Heart rate measured" pct={s.data_quality?.hr_valid_pct} />
+              <QualityBar label="Movement measured" pct={s.data_quality?.movement_valid_pct} />
+            </div>
+            {Math.min(s.data_quality?.hr_valid_pct ?? 100, s.data_quality?.movement_valid_pct ?? 100) < 50 && (
+              <p className="mt-4 text-sm text-[#ef8a7b]">Data is incomplete — the score may be inaccurate.</p>
+            )}
           </section>
 
           <section className="mt-12 grid gap-x-12 gap-y-10 md:grid-cols-2">

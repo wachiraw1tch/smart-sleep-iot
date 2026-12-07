@@ -1,9 +1,10 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import Link from "next/link";
-import { Fan, Power, Sunrise, Loader2 } from "lucide-react";
-import { control, ago, fmt, nodeName, tsOf, GATEWAY_STALE_MS, type Telemetry } from "@/lib/api";
+import { useRouter } from "next/navigation";
+import { Fan, Power, Sunrise, Loader2, Moon, X } from "lucide-react";
+import { control, ago, brightness, fmt, fmtTime, nodeName, tsOf, GATEWAY_STALE_MS, SLEEP_START_VALID_MS, type Telemetry } from "@/lib/api";
 import { useDashboard, useNow } from "@/lib/hooks";
 import { Btn, Header, LineChart, Metric, Segmented, SectionTitle, StatusLine, Warning } from "@/components/ui";
 
@@ -15,6 +16,13 @@ function bedState(r: Telemetry | null, online: boolean) {
   if (!r.finger) return { label: "Out of bed", note: "No one detected on the sensor.", color: "#ef8a7b" };
   if (r.move_avg > 0.1) return { label: "Moving", note: "Movement detected in bed — likely light sleep or turning over.", color: "#f0b35a" };
   return { label: "Sleeping", note: "Lying still with a steady heart rate.", color: "#8fb0e8" };
+}
+
+function lightNote(pct: number | null) {
+  if (pct === null) return "No reading";
+  if (pct < 10) return "Dark";
+  if (pct < 40) return "Dim";
+  return "Lights on";
 }
 
 function noiseNote(r: Telemetry | null) {
@@ -30,7 +38,9 @@ export default function LivePage() {
   const { data, error, realtime, refresh } = useDashboard();
   const [picked, setPicked] = useState<number | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [msg, setMsg] = useState<React.ReactNode>(null);
+  const [msg, setMsg] = useState<ReactNode>(null);
+  const [wakeMsg, setWakeMsg] = useState<ReactNode>(null);
+  const router = useRouter();
 
   const latest = useMemo(() => data?.latest ?? [], [data]);
   const byNode = useMemo(() => {
@@ -62,7 +72,10 @@ export default function LivePage() {
     [latest, nodeId],
   );
 
-  const run = async (key: string, fn: () => Promise<React.ReactNode | void>) => {
+  const sleepStartMs = settings?.sleep_start ? new Date(settings.sleep_start).getTime() : null;
+  const sleepActive = sleepStartMs !== null && now !== null && now - sleepStartMs < SLEEP_START_VALID_MS;
+
+  const run = async (key: string, fn: () => Promise<ReactNode | void>) => {
     setBusy(key);
     setMsg(null);
     try {
@@ -76,24 +89,55 @@ export default function LivePage() {
     }
   };
 
-  const wake = () =>
-    run("wake", async () => {
-      const r = await control("wake");
-      if (r.skipped) return <span className="text-[#f0b35a]">Not analysed: {String(r.reason ?? "skipped")}</span>;
-      return (
-        <>
-          Night analysed.{" "}
-          <Link href="/report" className="underline">
-            Open the report
-          </Link>
-        </>
+  // "I'm awake": the AI takes 10–50 s, then one of 4 outcomes.
+  const wake = async (force = false) => {
+    setBusy("wake");
+    setMsg(null);
+    setWakeMsg(null);
+    try {
+      const r = await control("wake", force ? "force" : undefined);
+      const reason = String(r.reason ?? "");
+      if (r.skipped && reason.includes("already")) {
+        setWakeMsg(
+          <>
+            Tonight was already analysed.{" "}
+            <button className="underline" onClick={() => wake(true)}>
+              Analyse again
+            </button>{" "}
+            ·{" "}
+            <Link href="/report" className="underline">
+              Open the report
+            </Link>
+          </>,
+        );
+      } else if (r.skipped && reason.includes("not enough")) {
+        setWakeMsg(<span className="text-[#f0b35a]">Not enough sleep data — wear the sensor for a while before pressing this.</span>);
+      } else if (r.skipped) {
+        setWakeMsg(<span className="text-[#f0b35a]">Not analysed: {reason || "skipped"}</span>);
+      } else {
+        setWakeMsg(<span className="text-[#9bd1a0]">Analysis done — sleep score {String(r.score ?? "--")}. Opening the report…</span>);
+        setTimeout(() => router.push("/report"), 1500);
+      }
+      refresh();
+    } catch {
+      setWakeMsg(
+        <span className="text-[#ef8a7b]">
+          The AI did not respond (it can be busy at peak times).{" "}
+          <button className="underline" onClick={() => wake(force)}>
+            Try again
+          </button>
+        </span>,
       );
-    });
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const sensorIssues: string[] = [];
-  if (row && nodeOnline && row.node_id > 0) {
-    if (!row.max_ok) sensorIssues.push("Heart-rate sensor (MAX30102) is not responding");
-    if (!row.mpu_ok) sensorIssues.push("Motion sensor (MPU6050) is not responding");
+  // The node can keep sending while a sensor on it is dead (loose wire), so check the latest row.
+  if (row && row.node_id > 0) {
+    if (!row.max_ok) sensorIssues.push("Heart-rate sensor (MAX30102) is not working — check the wire at the wrist");
+    if (!row.mpu_ok) sensorIssues.push("Motion sensor (MPU6050) is not working — check the wire at the wrist");
   }
   if (row && gwOnline && row.temp === null) sensorIssues.push("Temperature sensor (DHT11) cannot be read");
 
@@ -131,7 +175,7 @@ export default function LivePage() {
       {(sensorIssues.length > 0 || (gw?.status?.buffered ?? 0) > 5) && (
         <div className="mt-6 space-y-2">
           {sensorIssues.map((s) => (
-            <Warning key={s}>{s} — check the wiring; the reading shows -- until it recovers.</Warning>
+            <Warning key={s}>{s}. Its reading shows -- until it recovers.</Warning>
           ))}
           {(gw?.status?.buffered ?? 0) > 5 && <Warning>Gateway is sending {gw!.status.buffered} buffered readings saved while the connection was down.</Warning>}
         </div>
@@ -158,6 +202,32 @@ export default function LivePage() {
               <dd className="mt-1 text-lg font-medium">{row ? (row.finger ? "In bed" : "Empty") : "--"}</dd>
             </div>
           </dl>
+
+          <div className="mt-10 border-t border-[#34312b] pt-6">
+            <Btn primary className="w-full px-6 py-4 text-base sm:w-auto" disabled={busy !== null} onClick={() => run("sleep", () => control("sleep_start").then(() => "Sleep start saved — the AI will only use data from now on."))}>
+              {busy === "sleep" ? <Loader2 className="h-5 w-5 animate-spin" /> : <Moon className="h-5 w-5" />}
+              {sleepActive ? "Start sleep again" : "Start sleep"}
+            </Btn>
+            <p className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-[#b3ab9c]">
+              {sleepActive ? (
+                <>
+                  <span>
+                    Sleep started at <b className="font-semibold text-[#f1ebdf]">{fmtTime(sleepStartMs!)}</b>
+                  </span>
+                  <button
+                    className="inline-flex items-center gap-1 text-[#9a9388] underline hover:text-[#f1ebdf] disabled:opacity-40"
+                    disabled={busy !== null}
+                    onClick={() => run("sleep", () => control("sleep_start", "clear").then(() => "Sleep start cleared — the system will guess the sleep period."))}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <span>Not started. Press it when you go to bed, then press I&apos;m awake in the morning.</span>
+              )}
+            </p>
+          </div>
         </div>
 
         <div>
@@ -184,11 +254,13 @@ export default function LivePage() {
               {busy === "fan" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Power className="h-4 w-4" />}
               {fanStopped ? "Resume fan" : "Stop fan"}
             </Btn>
-            <Btn className="flex-1" disabled={busy !== null} onClick={wake}>
+            <Btn className="flex-1" disabled={busy !== null} onClick={() => wake()}>
               {busy === "wake" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sunrise className="h-4 w-4" />}
               I&apos;m awake
             </Btn>
           </div>
+          {busy === "wake" && <p className="mt-3 text-sm text-[#cfc7b8]">Analysing your night… this takes 10–50 s.</p>}
+          {wakeMsg && busy !== "wake" && <p className="mt-3 text-sm text-[#cfc7b8]">{wakeMsg}</p>}
 
           <div className="mt-5 flex items-center justify-between gap-3">
             <Segmented
@@ -223,7 +295,7 @@ export default function LivePage() {
       <section className="mt-12 grid grid-cols-1 divide-y divide-[#34312b] border-y border-[#34312b] sm:grid-cols-2 md:grid-cols-4 md:divide-x md:divide-y-0">
         <Metric label="Heart rate" sensor="MAX30102" value={fmt(hr)} unit="BPM" sub={!row ? "No reading" : row.finger ? (hr ? "Finger detected" : "Finding pulse…") : "No finger"} tone={hr !== null && (hr < 40 || hr > 120) ? "bad" : undefined} />
         <Metric label="Room temperature" sensor="DHT11" value={fmt(row?.temp, 1)} unit="°C" sub={`Humidity ${row?.hum == null ? "--" : `${fmt(row.hum)}%`}`} tone={row?.temp != null && row.temp > 30 ? "warn" : undefined} />
-        <Metric label="Ambient light" sensor="KY-018" value={fmt(row?.light)} unit="/ 4095" sub={row ? "Raw sensor value" : "No reading"} />
+        <Metric label="Ambient light" sensor="KY-018" value={fmt(brightness(row?.light))} unit="% bright" sub={lightNote(brightness(row?.light))} />
         <Metric label="Noise level" sensor="KY-037" value={fmt(row?.noise_avg)} unit="p-p" sub={noiseNote(row)} tone={row && row.noise_max > 600 ? "warn" : undefined} />
       </section>
 

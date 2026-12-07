@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Copy, Check, BellRing, Loader2 } from "lucide-react";
 import { control, fetchRange, fmt, fmtDateTime, nodeName, tsOf, GATEWAY_STALE_MS } from "@/lib/api";
 import { useDashboard, useNow } from "@/lib/hooks";
-import { Btn, Header, SectionTitle, StatusLine } from "@/components/ui";
+import { Btn, Header, SectionTitle, StatusLine, Warning } from "@/components/ui";
 
 const GAP_MS = 30_000;
 const WINDOW_MS = 24 * 3600_000;
@@ -75,12 +75,15 @@ export default function SystemPage() {
   const nodeStats = gw?.status?.nodes ?? [];
 
   const latestByNode = useMemo(() => {
-    const m = new Map<number, { online: boolean; simulated: boolean; received_at: string }>();
+    const m = new Map<number, { online: boolean; simulated: boolean; received_at: string; max_ok: boolean; mpu_ok: boolean }>();
     for (const r of data?.latest ?? []) if (!m.has(r.node_id)) m.set(r.node_id, r);
     return m;
   }, [data]);
   const onlineNodes = [...latestByNode.entries()].filter(([id, r]) => id > 0 && r.online && now !== null && now - new Date(r.received_at).getTime() < GATEWAY_STALE_MS);
   const totalNodes = [...latestByNode.keys()].filter((id) => id > 0).length;
+  const sensorDown = [...latestByNode.entries()]
+    .filter(([id, r]) => id > 0 && (!r.max_ok || !r.mpu_ok))
+    .map(([id, r]) => `${nodeName(id)}: ${[!r.max_ok && "heart-rate sensor (MAX30102)", !r.mpu_ok && "motion sensor (MPU6050)"].filter(Boolean).join(" and ")} not working — check the wire at the wrist`);
   const simOnline = onlineNodes.filter(([, r]) => r.simulated).length;
 
   const pdrRows = nodeStats.map((n) => ({ ...n, pdr: n.received + n.missed > 0 ? n.received / (n.received + n.missed) : null }));
@@ -131,6 +134,14 @@ export default function SystemPage() {
         }
       />
 
+      {sensorDown.length > 0 && (
+        <div className="mt-6 space-y-2">
+          {sensorDown.map((t) => (
+            <Warning key={t}>{t}</Warning>
+          ))}
+        </div>
+      )}
+
       <section className="mt-10 grid grid-cols-2 divide-[#34312b] border-y border-[#34312b] md:grid-cols-4 md:divide-x">
         <Stat label="Latency" value={ms(lat?.mean_ms)} sub={`min ${ms(lat?.min_ms)} · max ${ms(lat?.max_ms)}`} />
         <Stat label="Packet delivery" value={pct(pdrMean)} sub={pdrVals.length > 1 ? `min ${pct(Math.min(...pdrVals))} · max ${pct(Math.max(...pdrVals))}` : "received ÷ (received + missed)"} />
@@ -162,7 +173,7 @@ export default function SystemPage() {
                   <td className="py-2.5 text-right">{r.missed.toLocaleString()}</td>
                   <td className={`py-2.5 text-right ${r.pdr !== null && r.pdr < 0.95 ? "text-[#f0b35a]" : ""}`}>{pct(r.pdr)}</td>
                   <td className="py-2.5 text-right">{r.duplicates}</td>
-                  <td className="py-2.5 text-right">{r.i2c_resets}</td>
+                  <td className={`py-2.5 text-right ${r.i2c_resets > 0 ? "text-[#f0b35a]" : ""}`}>{r.i2c_resets}</td>
                   <td className="py-2.5 text-right">{uptime?.byNode[r.node_id] ? pct(uptime.byNode[r.node_id].pct) : "--"}</td>
                   <td className="py-2.5 text-right text-[#cfc7b8]">{(r.last_seen_ms_ago / 1000).toFixed(1)} s ago</td>
                 </tr>
@@ -177,6 +188,7 @@ export default function SystemPage() {
             </tbody>
           </table>
         </div>
+        <p className="mt-3 text-xs text-[#8a8478]">I²C resets that keep rising mean a loose sensor wire on that node.</p>
       </section>
 
       <section className="mt-12 grid gap-12 md:grid-cols-2 md:gap-16">

@@ -62,6 +62,8 @@ export interface Settings {
   mode: "auto" | "manual";
   fan_level: number;
   ai_fan_level: number;
+  /** Last time "Start sleep" was pressed (UTC), null = never. */
+  sleep_start?: string | null;
   updated_at?: string;
 }
 
@@ -90,6 +92,9 @@ export interface SleepReport {
     hum_avg?: number;
     noise_events?: number;
     fan_level_avg?: number;
+    brightness_pct_avg?: number;
+    sleep_start_source?: "button" | "auto";
+    data_quality?: { hr_valid_pct?: number; movement_valid_pct?: number };
     hourly?: Record<string, { hr?: number; move?: number; temp?: number; noise?: number }>;
   } | null;
 }
@@ -122,7 +127,7 @@ export async function fetchDashboard(): Promise<DashboardData> {
   return res.json();
 }
 
-export type ControlAction = "stop" | "resume" | "mode" | "fan_level" | "wake" | "rating" | "test_alert";
+export type ControlAction = "stop" | "resume" | "mode" | "fan_level" | "wake" | "sleep_start" | "rating" | "test_alert";
 
 /** Commands go through the backend (no key in the browser). */
 export async function control(action: ControlAction, value?: string | number): Promise<Record<string, unknown>> {
@@ -207,5 +212,11 @@ export function ago(t: number | string | null, now: number) {
   if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
   return `${Math.floor(s / 86400)}d ago`;
 }
+
+/** Light sensor: raw 0–4095, higher = darker. Shown as brightness %. */
+export const brightness = (light: number | null | undefined) => (light === null || light === undefined ? null : Math.round(100 * (1 - light / 4095)));
+
+/** A "Start sleep" press counts for 14 h. */
+export const SLEEP_START_VALID_MS = 14 * 3600_000;
 
 export const nodeName = (id: number) => (id === 0 ? "Room only" : id >= 100 ? `Sim node ${id}` : `Node ${id}`);

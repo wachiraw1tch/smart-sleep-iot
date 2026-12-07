@@ -2,11 +2,11 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight, Loader2 } from "lucide-react";
-import { currentNight, fetchRange, fmtDate, fmtDateTime, nightWindow, nodeName, shiftDate, tsOf, type Telemetry } from "@/lib/api";
+import { brightness, currentNight, fetchRange, supabase, fmtDate, fmtDateTime, nightWindow, nodeName, shiftDate, tsOf, type Telemetry } from "@/lib/api";
 import { Header, LineChart, Segmented, SectionTitle, type Pt } from "@/components/ui";
 import { useNow } from "@/lib/hooks";
 
-const COLS = ["received_at", "device_ts", "node_id", "simulated", "hr", "finger", "move_avg", "temp", "hum", "light", "noise_avg", "fan_level"] as const;
+const COLS = ["received_at", "device_ts", "node_id", "simulated", "max_ok", "mpu_ok", "hr", "finger", "move_avg", "temp", "hum", "light", "noise_avg", "fan_level"] as const;
 type Row = Pick<Telemetry, (typeof COLS)[number]>;
 const BUCKET_MS = 60_000;
 
@@ -24,7 +24,7 @@ interface Bucket {
 
 const mean = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
 
-/** 1-minute averages; HR ignores 0 (= no value). */
+/** 1-minute averages. HR 0 (= no value) and rows from a failed sensor are skipped, so the line breaks instead of dropping to 0. */
 function bucketize(rows: Row[]): Bucket[] {
   const m = new Map<number, Row[]>();
   for (const r of rows) {
@@ -35,11 +35,11 @@ function bucketize(rows: Row[]): Bucket[] {
     .sort((a, b) => a[0] - b[0])
     .map(([t, rs]) => ({
       t,
-      hr: mean(rs.filter((r) => r.hr > 0).map((r) => r.hr)),
-      move: mean(rs.map((r) => r.move_avg)),
+      hr: mean(rs.filter((r) => r.max_ok && r.hr > 0).map((r) => r.hr)),
+      move: mean(rs.filter((r) => r.mpu_ok).map((r) => r.move_avg)),
       temp: mean(rs.filter((r) => r.temp !== null).map((r) => r.temp!)),
       hum: mean(rs.filter((r) => r.hum !== null).map((r) => r.hum!)),
-      light: mean(rs.map((r) => r.light)),
+      light: mean(rs.map((r) => brightness(r.light)!)),
       noise: mean(rs.map((r) => r.noise_avg)),
       fan: mean(rs.map((r) => r.fan_level)),
       inBed: rs.filter((r) => r.finger).length > rs.length / 2,
@@ -113,7 +113,24 @@ function HistoryView({ now }: { now: number }) {
   const defaultNode = nodeIds.find((id) => id > 0 && !rows.find((r) => r.node_id === id)?.simulated) ?? nodeIds[0] ?? null;
   const nodeId = picked !== null && nodeIds.includes(picked) ? picked : defaultNode;
   const buckets = useMemo(() => bucketize(rows.filter((r) => r.node_id === nodeId)), [rows, nodeId]);
-  const spans = useMemo(() => bedSpans(buckets), [buckets]);
+  // Latest "Start sleep" press; only the most recent one is stored by the backend.
+  const [sleepStart, setSleepStart] = useState<number | null>(null);
+  useEffect(() => {
+    supabase()
+      .from("settings")
+      .select("sleep_start")
+      .eq("id", 1)
+      .single()
+      .then(({ data }) => setSleepStart(data?.sleep_start ? new Date(data.sleep_start).getTime() : null));
+  }, []);
+  const fromButton = sleepStart !== null && sleepStart >= win.from.getTime() && sleepStart < win.to.getTime() && buckets.some((b) => b.t >= sleepStart);
+  const spans = useMemo((): [number, number][] => {
+    if (!fromButton) return bedSpans(buckets);
+    // From "Start sleep" until the last minute someone was in bed (= woke up).
+    const after = buckets.filter((b) => b.t >= sleepStart!);
+    const lastIn = [...after].reverse().find((b) => b.inBed) ?? after[after.length - 1];
+    return [[sleepStart!, lastIn.t + BUCKET_MS]];
+  }, [buckets, fromButton, sleepStart]);
   const xDomain: [number, number] | undefined = buckets.length ? [buckets[0].t, buckets[buckets.length - 1].t + BUCKET_MS] : undefined;
   const bedMin = buckets.filter((b) => b.inBed).length;
   const late = rows.filter((r) => r.node_id === nodeId && r.device_ts && new Date(r.received_at).getTime() - new Date(r.device_ts).getTime() > 60_000).length;
@@ -123,7 +140,7 @@ function HistoryView({ now }: { now: number }) {
     { title: "Movement", k: "move", unit: "m/s²", digits: 2, lo: 0 },
     { title: "Room temperature", k: "temp", unit: "°C", digits: 1 },
     { title: "Noise level", k: "noise", unit: "p-p" },
-    { title: "Ambient light", k: "light", unit: "/ 4095", lo: 0, hi: 4095 },
+    { title: "Brightness", k: "light", unit: "%", lo: 0, hi: 100 },
     { title: "Fan speed", k: "fan", unit: "%", lo: 0, hi: 100 },
   ];
 
@@ -182,7 +199,7 @@ function HistoryView({ now }: { now: number }) {
       {res?.error && <p className="mt-4 text-sm text-[#ef8a7b]">{res.error}</p>}
       <p className="mt-3 text-xs text-[#8a8478]">
         <span className="mr-1.5 inline-block h-2.5 w-2.5 rounded-sm bg-[#8fb0e8]/30 align-middle" />
-        Shaded = in bed (sensor worn). Gaps in a line = no data received.
+        {fromButton ? "Shaded = sleep period (from Start sleep to waking)." : "Shaded = in bed (sensor worn)."} Gaps in a line = no data or sensor not working.
       </p>
 
       <div className="mt-6 grid gap-x-12 gap-y-10 md:grid-cols-2">
