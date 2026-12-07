@@ -54,10 +54,24 @@ async function handle(req: Request): Promise<Response> {
         return Response.json({ error: String(e) }, { status: 500 });
       }
     case "rating": {
-      const rating = Math.round(Number(value));
+      // value = { night_date, rating } (ให้คะแนนคืนที่เลือก แก้ได้เรื่อยๆ) หรือ ตัวเลขเฉยๆ (แบบเก่า = คืนล่าสุดที่มีรายงาน)
+      const v = (typeof value === "object" && value ? value : { rating: value }) as { night_date?: unknown; rating?: unknown };
+      const rating = Math.round(Number(v.rating));
       if (!(rating >= 1 && rating <= 5)) return Response.json({ error: "rating 1-5" }, { status: 400 });
-      await s.from("user_ratings").upsert({ night_date: nightDateFor(new Date()), rating });
-      return Response.json({ ok: true });
+      let night: string;
+      if (v.night_date !== undefined) {
+        if (typeof v.night_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(v.night_date))
+          return Response.json({ error: "night_date must be YYYY-MM-DD" }, { status: 400 });
+        const { data: rep } = await s.from("sleep_reports").select("id").eq("night_date", v.night_date).limit(1).maybeSingle();
+        if (!rep) return Response.json({ error: "no report for that night" }, { status: 404 });
+        night = v.night_date;
+      } else {
+        const { data: last } = await s.from("sleep_reports").select("night_date").order("night_date", { ascending: false }).limit(1).maybeSingle();
+        night = last?.night_date ?? nightDateFor(new Date());
+      }
+      const { error } = await s.from("user_ratings").upsert({ night_date: night, rating }, { onConflict: "night_date" });
+      if (error) return Response.json({ error: error.message }, { status: 500 });
+      return Response.json({ ok: true, night_date: night, rating });
     }
     case "test_alert": {
       const sent = await notify("✅ Smart Sleep: ทดสอบการแจ้งเตือน — ระบบแจ้งเตือนทำงานปกติ");

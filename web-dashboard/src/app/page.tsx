@@ -142,11 +142,6 @@ export default function Page() {
           <button className="rounded border px-2 py-1" onClick={() => act("sleep_start")}>เริ่มนอน</button>
           <button className="rounded border px-2 py-1" onClick={() => act("wake")}>ตื่นแล้ว (ให้ AI วิเคราะห์)</button>
           <button className="rounded border px-2 py-1" onClick={() => act("wake", "force")}>วิเคราะห์ใหม่</button>
-          {[1, 2, 3, 4, 5].map((v) => (
-            <button key={v} className="rounded border px-2 py-1" onClick={() => act("rating", v)}>
-              {"★".repeat(v)}
-            </button>
-          ))}
         </div>
         {msg && <p className="mt-1 break-all text-xs opacity-70">{msg}</p>}
       </section>
@@ -164,6 +159,19 @@ export default function Page() {
               </p>
               <p>{r.summary}</p>
               <p className="whitespace-pre-line opacity-80">{r.advice}</p>
+              <p className="mt-1">
+                ให้คะแนนคืน {r.night_date} (แก้ได้ตลอด):{" "}
+                {[1, 2, 3, 4, 5].map((v) => (
+                  <button
+                    key={v}
+                    title={`${v}/5`}
+                    className={`px-0.5 text-lg ${rating && v <= rating.rating ? "text-yellow-500" : "opacity-30"}`}
+                    onClick={() => act("rating", { night_date: r.night_date, rating: v })}
+                  >
+                    ★
+                  </button>
+                ))}
+              </p>
             </div>
           );
         })}

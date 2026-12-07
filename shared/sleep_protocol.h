@@ -42,4 +42,6 @@ struct __attribute__((packed)) AckPacket {
     uint8_t  type;          // PKT_ACK
     uint8_t  node_id;
     uint16_t seq;           // seq ที่ได้รับ
+    uint8_t  channel;       // WiFi channel ที่ gateway ใช้อยู่ -> node ย้ายตามได้ทันที
+                            // (channel ติดกันคลื่นเหลื่อมกัน: node อยู่ ch ผิดก็ยังส่งถึงบ้าง แต่ ACK หาย -> ส่งซ้ำเยอะ)
 };

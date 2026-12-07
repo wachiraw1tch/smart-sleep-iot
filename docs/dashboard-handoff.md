@@ -201,7 +201,7 @@ async function control(action, value) {
 | ยกเลิกเริ่มนอน | `control("sleep_start", "clear")` | กลับไปให้ระบบเดาช่วงนอนเอง | ทันที |
 | ตื่นแล้ว | `control("wake")` | AI วิเคราะห์ทั้งคืน + Discord (คืนละครั้ง) | 10–50 วิ |
 | วิเคราะห์ใหม่ | `control("wake", "force")` | วิเคราะห์ทับของเดิม | 10–50 วิ |
-| ให้คะแนนการนอน | `control("rating", 4)` | 1–5 | ทันที |
+| ให้คะแนนการนอน | `control("rating", { night_date: "2026-12-07", rating: 4 })` | 1–5, คืนที่มีรายงาน (กดซ้ำ = แก้คะแนน) · แบบเก่า `control("rating", 4)` = คืนล่าสุดที่มีรายงาน | ทันที |
 | ทดสอบแจ้งเตือน | `control("test_alert")` | ส่งข้อความทดสอบเข้า Discord | ทันที |
 
 ผลของ `wake` อาจเป็น `{"skipped": true, "reason": "not enough sleep data"}` (ยังไม่มีช่วงที่มีคนนอน) หรือ `"already analyzed"` (คืนนี้วิเคราะห์แล้ว — ใช้ `force`)
@@ -226,7 +226,7 @@ async function control(action, value) {
 **หน้า 3 — รายงานหลังตื่น (Report)** — *M4*
 - คะแนน AI, สรุป, คำแนะนำ, พัดลมคืนถัดไป, การ์ดจาก `stats` (เข้านอน–ตื่น, ตื่นกลางดึก, หัวใจเฉลี่ย)
 - กราฟรายชั่วโมงจาก `stats.hourly`
-- ดาว 1–5 ให้คะแนนเอง (`control("rating", n)`)
+- ดาว 1–5 ให้คะแนนเอง ในการ์ดรายงานแต่ละคืน (`control("rating", { night_date, rating })`) แก้ได้ตลอด
 
 **หน้า 4 — ระบบ/ผลทดสอบ (System)** — *Testing & Analysis (10 คะแนน)*
 - Packet delivery rate ต่อ node, duplicates, i2c_resets (`gateway_status.status.nodes`)
