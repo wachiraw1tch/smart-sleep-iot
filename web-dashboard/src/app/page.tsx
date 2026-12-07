@@ -139,6 +139,7 @@ export default function Page() {
               manual {v}%
             </button>
           ))}
+          <button className="rounded border px-2 py-1" onClick={() => act("sleep_start")}>เริ่มนอน</button>
           <button className="rounded border px-2 py-1" onClick={() => act("wake")}>ตื่นแล้ว (ให้ AI วิเคราะห์)</button>
           <button className="rounded border px-2 py-1" onClick={() => act("wake", "force")}>วิเคราะห์ใหม่</button>
           {[1, 2, 3, 4, 5].map((v) => (

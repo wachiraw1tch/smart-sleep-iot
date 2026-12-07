@@ -48,9 +48,11 @@ create table if not exists settings (
   ai_fan_level smallint not null default 50 check (ai_fan_level between 0 and 100), -- AI ตั้งให้ (M4)
   stop_cmd     integer not null default 0,   -- ตัวนับ: เพิ่มขึ้น = สั่งหยุดพัดลม
   resume_cmd   integer not null default 0,   -- ตัวนับ: เพิ่มขึ้น = สั่งเปิดพัดลมกลับ
+  sleep_start  timestamptz,                  -- เวลากดปุ่ม "เริ่มนอน" (AI ใช้ข้อมูลตั้งแต่ตอนนี้)
   updated_at   timestamptz not null default now()
 );
 insert into settings (id) values (1) on conflict (id) do nothing;
+alter table settings add column if not exists sleep_start timestamptz;  -- สำหรับฐานข้อมูลที่สร้างไปก่อนแล้ว
 
 -- ---------- ผลวิเคราะห์ของ AI หลังตื่น (M4) ----------
 create table if not exists sleep_reports (

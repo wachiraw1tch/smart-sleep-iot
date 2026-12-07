@@ -1,9 +1,9 @@
 // POST /api/control — ปุ่มบนเว็บ (ของเราหรือของเพื่อน)
-// body: { action: "stop" | "resume" | "mode" | "fan_level" | "wake" | "rating", value?: ... }
+// body: { action: "stop" | "resume" | "mode" | "fan_level" | "wake" | "rating" | "sleep_start" | "test_alert", value?: ... }
 import { db, nightDateFor, withCors, CORS_HEADERS, notify } from "@/lib/server";
 import { analyzeNight } from "@/lib/analyze";
 
-export const maxDuration = 60;
+export const maxDuration = 60; // Vercel Hobby สูงสุด 60 วิ
 
 export function OPTIONS() {
   return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -38,6 +38,13 @@ async function handle(req: Request): Promise<Response> {
       const level = Math.max(0, Math.min(100, Math.round(Number(value))));
       await s.from("settings").update({ fan_level: level, updated_at: now }).eq("id", 1);
       return Response.json({ ok: true, fan_level: level });
+    }
+    case "sleep_start": {
+      // กดตอนจะนอนจริง -> AI จะวิเคราะห์เฉพาะข้อมูลหลังเวลานี้ (value = "clear" เพื่อยกเลิก)
+      const at = value === "clear" ? null : now;
+      const { error } = await s.from("settings").update({ sleep_start: at, updated_at: now }).eq("id", 1);
+      if (error) return Response.json({ error: error.message, hint: "run: alter table settings add column sleep_start timestamptz;" }, { status: 500 });
+      return Response.json({ ok: true, sleep_start: at });
     }
     case "wake":
       try {

@@ -2,7 +2,7 @@
 // ถ้าคืนนั้นวิเคราะห์ไปแล้ว (จากปุ่ม) จะข้าม
 import { analyzeNight } from "@/lib/analyze";
 
-export const maxDuration = 60;
+export const maxDuration = 60; // Vercel Hobby สูงสุด 60 วิ
 
 export async function GET(req: Request) {
   const secret = process.env.CRON_SECRET;

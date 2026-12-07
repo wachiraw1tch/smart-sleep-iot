@@ -119,7 +119,7 @@ const { data: settings } = await supabase.from("settings").select("*").eq("id", 
 | `move_max` | float | การขยับสูงสุดใน 1 วิ | ใช้จับ "พลิกตัว" |
 | `temp` | float / null | อุณหภูมิห้อง (°C) | null = เซนเซอร์อ่านไม่ได้ |
 | `hum` | float / null | ความชื้น (%) | |
-| `light` | int | แสง ค่าดิบ 0–4095 | ค่าน้อย/มาก = มืด/สว่าง ขึ้นกับโมดูล — แสดงเป็นแถบเทียบ |
+| `light` | int | แสง ค่าดิบ 0–4095 | **ค่ายิ่งสูงยิ่งมืด** (เปิดไฟ ~1200–1500, ปิดไฟ ~3900) → แสดงเป็น % ความสว่าง = `round(100 × (1 − light/4095))` |
 | `noise_avg` | int | ความดังเฉลี่ย (ค่าดิบ peak-to-peak) | ไม่ใช่ dB — แสดงเป็นระดับ "เงียบ/ปกติ/ดัง" |
 | `noise_max` | int | ความดังสูงสุดใน 1 วิ | > ~600 = เสียงดังกระทันหัน |
 | `fan_level` | int | ความแรงพัดลมตอนนั้น 0–100 % | |
@@ -147,6 +147,7 @@ const { data: settings } = await supabase.from("settings").select("*").eq("id", 
 | `fan_level` | ความแรงที่ตั้งเอง 0–100 (โหมด manual) |
 | `ai_fan_level` | ความแรงที่ AI ตั้งให้คืนนี้ 0–100 |
 | `stop_cmd`, `resume_cmd` | เลขลำดับคำสั่งหยุด/เปิด (ไม่ต้องแสดง — ใช้ `gateway_status.fan_stopped` แทน) |
+| `sleep_start` | เวลาที่กด "เริ่มนอน" ล่าสุด (UTC, null = ยังไม่เคยกด) — AI ใช้ข้อมูลตั้งแต่เวลานี้ |
 
 ### 4.4 `sleep_reports` — ผลวิเคราะห์ของ AI (1 แถวต่อคืน)
 
@@ -163,8 +164,10 @@ const { data: settings } = await supabase.from("settings").select("*").eq("id", 
 
 **`stats`** (ใช้ทำการ์ดสรุปตอนเช้าได้เลย):
 `bed_time_th`, `wake_time_th`, `hours_in_bed`, `awakenings` (ตื่นกลางดึกกี่ครั้ง), `hr_avg`, `hr_min`, `hr_max`,
-`movement_avg`, `movement_events` (ขยับแรงกี่ครั้ง), `temp_avg`, `temp_max`, `hum_avg`, `light_avg`,
-`noise_events` (เสียงดังกี่ครั้ง), `fan_level_avg`,
+`movement_avg`, `movement_events` (ขยับแรงกี่ครั้ง), `temp_avg`, `temp_max`, `hum_avg`,
+`brightness_pct_avg` (ความสว่างเฉลี่ย 0–100 %, 0 = มืดสนิท), `noise_events` (เสียงดังกี่ครั้ง), `fan_level_avg`,
+`sleep_start_source` (`button` = ผู้ใช้กด "เริ่มนอน", `auto` = ระบบเดาช่วงนอนเอง),
+`data_quality` → `{ hr_valid_pct, movement_valid_pct }` (% ของเวลานอนที่เซนเซอร์อ่านค่าได้จริง),
 `hourly` → `{ "23:00": { "move", "hr", "temp", "noise" }, ... }` (ค่าเฉลี่ยรายชั่วโมง — ทำกราฟแท่งได้)
 
 ### 4.5 `user_ratings` — คะแนนที่ผู้ใช้ให้เอง
@@ -194,8 +197,10 @@ async function control(action, value) {
 | โหมดอัตโนมัติ (AI) | `control("mode", "auto")` | ใช้ระดับที่ AI ตั้ง เปิดเฉพาะตอนมีคนนอน | ≤ 5 วิ |
 | โหมดตั้งเอง | `control("mode", "manual")` | ใช้ค่าจากแถบเลื่อน | ≤ 5 วิ |
 | แถบเลื่อนความแรง | `control("fan_level", 70)` | 0–100 (มีผลในโหมด manual) | ≤ 5 วิ |
-| ตื่นแล้ว | `control("wake")` | AI วิเคราะห์ทั้งคืน + Discord (คืนละครั้ง) | 5–20 วิ |
-| วิเคราะห์ใหม่ | `control("wake", "force")` | วิเคราะห์ทับของเดิม | 5–20 วิ |
+| **เริ่มนอน** | `control("sleep_start")` | บันทึกเวลาเริ่มนอน — AI จะใช้ข้อมูลหลังเวลานี้เท่านั้น | ทันที |
+| ยกเลิกเริ่มนอน | `control("sleep_start", "clear")` | กลับไปให้ระบบเดาช่วงนอนเอง | ทันที |
+| ตื่นแล้ว | `control("wake")` | AI วิเคราะห์ทั้งคืน + Discord (คืนละครั้ง) | 10–50 วิ |
+| วิเคราะห์ใหม่ | `control("wake", "force")` | วิเคราะห์ทับของเดิม | 10–50 วิ |
 | ให้คะแนนการนอน | `control("rating", 4)` | 1–5 | ทันที |
 | ทดสอบแจ้งเตือน | `control("test_alert")` | ส่งข้อความทดสอบเข้า Discord | ทันที |
 
@@ -212,7 +217,7 @@ async function control(action, value) {
 - สถานะคน: "กำลังนอน" (`finger`) / "ไม่อยู่บนเตียง"
 - การ์ดค่าใหญ่ ๆ: หัวใจ (`hr`, 0 = "--"), การขยับ, อุณหภูมิ, ความชื้น, แสง, เสียง, พัดลม %
 - ป้ายเตือนเซนเซอร์เสีย (`max_ok`/`mpu_ok` = false, `temp` = null) — *ใช้เป็นหลักฐาน test case "sensor unplugged"*
-- ปุ่ม: หยุด/เปิดพัดลม, auto/manual, แถบเลื่อนความแรง, "ตื่นแล้ว"
+- ปุ่ม: **"เริ่มนอน"**, หยุด/เปิดพัดลม, auto/manual, แถบเลื่อนความแรง, "ตื่นแล้ว"
 
 **หน้า 2 — ย้อนหลัง (History)** — *Field testing ≥ 24 ชม.*
 - เลือกคืน → กราฟเส้นตามเวลา: หัวใจ, การขยับ, อุณหภูมิ, เสียง, แสง, ระดับพัดลม
@@ -240,3 +245,60 @@ async function control(action, value) {
 - **node_id 101, 102** มีเฉพาะตอนเปิดโหมดจำลอง
 - **Git (M8):** commit โค้ด dashboard ขึ้น repo `wachiraw1tch/smart-sleep-iot` ด้วยบัญชีของตัวเอง (เช่นโฟลเดอร์ `main-dashboard/`) — ทุกคนต้องมี commit
 - หน้าเว็บของ backend (`smart-sleep-iot.vercel.app`) เป็นหน้าดูข้อมูลแบบง่ายไว้ debug ใช้อ้างอิงวิธีเรียก API ได้ (`web-dashboard/src/app/page.tsx`)
+
+---
+
+## 8. ⭐ สิ่งที่ dashboard ต้องทำเพิ่ม (อัปเดต 7 ธ.ค.)
+
+หลังทดสอบนอนจริงคืนแรก เจอว่า AI นับช่วงทดสอบก่อนนอนเป็นเวลานอน และเข้าใจค่าแสงผิด — backend แก้แล้ว แต่ **dashboard ต้องเพิ่มของพวกนี้**:
+
+### 8.1 ปุ่ม "เริ่มนอน" (สำคัญสุด)
+- ปุ่มใหญ่ในหน้า Live: กดตอนจะนอนจริง → `control("sleep_start")`
+- ถ้าไม่กด ระบบจะเดาช่วงนอนเอง (อาจรวมช่วงทดสอบ/แตะเซนเซอร์ก่อนนอนเข้าไป)
+- แสดงสถานะใต้ปุ่ม: ถ้า `settings.sleep_start` อยู่ภายใน 14 ชม. → "เริ่มนอนเมื่อ 23:10" (เวลาไทย) + ปุ่มเล็ก "ยกเลิก" (`control("sleep_start", "clear")`)
+- ลำดับใช้งานจริง: **กด "เริ่มนอน" → นอน → ตื่นแล้วกด "ตื่นแล้ว"**
+- ที่เครื่อง gateway ก็ทำได้: **กดปุ่ม 3 ครั้งติดกัน = เริ่มนอน**, **กดค้าง 3 วิ = ตื่นแล้ว** → `settings.sleep_start` เปลี่ยนเหมือนกดบนเว็บ (dashboard แค่อ่านค่ามาแสดง)
+
+```js
+const startMs = settings.sleep_start ? new Date(settings.sleep_start).getTime() : 0;
+const sleeping = startMs && Date.now() - startMs < 14 * 3600_000;
+label = sleeping ? `เริ่มนอนเมื่อ ${new Date(startMs).toLocaleTimeString("th-TH", { timeZone: "Asia/Bangkok", hour: "2-digit", minute: "2-digit" })}` : "ยังไม่ได้กดเริ่มนอน";
+```
+
+### 8.2 แสง → แสดงเป็น % ความสว่าง
+- `light` ค่าดิบ **ยิ่งสูงยิ่งมืด** → แสดง `round(100 × (1 − light / 4095))` %
+- ใน report ใช้ `stats.brightness_pct_avg` (ไม่มี `light_avg` แล้ว)
+- ห้ามแสดงเป็น "ลักซ์" — เซนเซอร์นี้ไม่ได้วัดเป็นลักซ์
+
+### 8.3 ความน่าเชื่อถือของข้อมูล (หน้า Report)
+- แสดง `stats.data_quality.hr_valid_pct` / `movement_valid_pct` เป็นแถบ % เช่น "วัดหัวใจได้ 62% ของเวลานอน"
+  - ≥ 80% เขียว, 50–79% ส้ม, < 50% แดง + ข้อความ "ข้อมูลไม่ครบ ผลอาจคลาดเคลื่อน"
+- แสดงป้าย `stats.sleep_start_source`: `button` = "จากปุ่มเริ่มนอน ✓", `auto` = "ระบบเดาช่วงนอน"
+
+### 8.4 ผลของปุ่ม "ตื่นแล้ว" ต้องแสดงให้ผู้ใช้รู้
+AI ใช้เวลา **10–50 วิ** → ระหว่างรอแสดง "กำลังวิเคราะห์..." แล้วแสดงผลตามที่ได้:
+
+| ผลที่ได้ | แสดง |
+|---|---|
+| `{ night, score, fan, summary }` | "วิเคราะห์เสร็จ คะแนน 72" แล้วไปหน้า Report |
+| `{ skipped: true, reason: "not enough sleep data" }` | "ข้อมูลการนอนไม่พอ (ต้องสวมเซนเซอร์อย่างน้อยสักพัก)" |
+| `{ skipped: true, reason: "already analyzed" }` | "คืนนี้วิเคราะห์แล้ว" + ปุ่ม "วิเคราะห์ใหม่" (`wake`, `force`) |
+| `{ error: ... }` | "AI ไม่ตอบ ลองใหม่อีกครั้ง" (Gemini ช่วงคนใช้เยอะอาจล่ม) |
+
+### 8.5 เตือนเซนเซอร์บน node ดับ (หน้า Live + System)
+- เมื่อคืนเซนเซอร์บน node ดับกลางดึก (สายหลวม) โดยที่ node ยังส่งข้อมูลปกติ → ผู้ใช้ไม่รู้ตัว
+- ถ้า `max_ok = false` หรือ `mpu_ok = false` ในแถวล่าสุด → แบนเนอร์แดง "เซนเซอร์หัวใจ/การขยับไม่ทำงาน — ตรวจสายที่ข้อมือ"
+- หน้า System: แสดง `i2c_resets` ต่อ node (`gateway_status.status.nodes[]`) — ถ้าเพิ่มขึ้นเรื่อย ๆ = สายมีปัญหา
+
+### 8.6 กราฟย้อนหลัง (หน้า History)
+- แรเงาช่วงตั้งแต่ `sleep_start` ถึงเวลาตื่น เป็น "ช่วงนอน"
+- ค่า `hr = 0` อย่าพล็อตเป็น 0 (กราฟจะดิ่ง) → ใส่ `null` ให้เส้นขาดแทน
+- แถวที่ `max_ok`/`mpu_ok = false` ก็ใส่ `null` เหมือนกัน
+
+### Checklist
+- [ ] ปุ่ม "เริ่มนอน" + สถานะ + ยกเลิก
+- [ ] แสงเป็น % (Live, History, Report)
+- [ ] แถบ data quality + ป้ายที่มาของช่วงนอนใน Report
+- [ ] สถานะ/ผลของปุ่ม "ตื่นแล้ว" ครบ 4 กรณี
+- [ ] แบนเนอร์เซนเซอร์ดับ + `i2c_resets` ในหน้า System
+- [ ] กราฟ: `hr = 0` และเซนเซอร์เสีย → `null`

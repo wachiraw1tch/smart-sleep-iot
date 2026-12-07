@@ -32,13 +32,25 @@ const avg = (a: number[]) => (a.length ? a.reduce((s, x) => s + x, 0) / a.length
 const round = (x: number | null, d = 1) => (x == null ? null : Math.round(x * 10 ** d) / 10 ** d);
 
 // สรุปสถิติจากข้อมูลดิบ 14 ชม. ล่าสุด (เฉพาะช่วงที่มีคนนอน = finger)
-export function summarize(rows: Row[]) {
-  const real = rows.filter((r) => !r.simulated && r.node_id !== 0);
-  const asleep = real.filter((r) => r.finger);
-  if (asleep.length < 10) return null;
-
+// sleepStartMs = เวลากดปุ่ม "เริ่มนอน" (ถ้ามี) -> ใช้ข้อมูลตั้งแต่ตอนนั้นทั้งหมด ไม่ต้องเดาช่วงนอน
+export function summarize(allRows: Row[], sleepStartMs?: number | null) {
   const t = (r: Row) => new Date(r.device_ts ?? r.received_at).getTime();
-  asleep.sort((a, b) => t(a) - t(b));
+  const rows = sleepStartMs ? allRows.filter((r) => t(r) >= sleepStartMs) : allRows;
+  const real = rows.filter((r) => !r.simulated && r.node_id !== 0);
+  const withFinger = real.filter((r) => r.finger).sort((a, b) => t(a) - t(b));
+  if (withFinger.length < 10) return null;
+
+  // หา "ช่วงนอนหลัก": รวมช่วงที่มีนิ้วซึ่งห่างกันไม่เกิน 20 นาทีเป็นก้อนเดียว แล้วเลือกก้อนที่ยาวที่สุด
+  // -> ตัดการแตะเซนเซอร์ตอนทดสอบก่อนนอน/หลังตื่นทิ้ง ไม่ให้ AI นับเป็นเวลานอน
+  const segments: Row[][] = [];
+  for (const r of withFinger) {
+    const last = segments[segments.length - 1];
+    if (last && t(r) - t(last[last.length - 1]) <= 20 * 60_000) last.push(r);
+    else segments.push([r]);
+  }
+  const span = (s: Row[]) => t(s[s.length - 1]) - t(s[0]);
+  const asleep = sleepStartMs ? withFinger : segments.reduce((a, b) => (span(b) > span(a) ? b : a));
+  if (asleep.length < 10) return null;
   const start = t(asleep[0]);
   const end = t(asleep[asleep.length - 1]);
 
@@ -71,6 +83,8 @@ export function summarize(rows: Row[]) {
   }
 
   return {
+    bed_start_ms: start,
+    sleep_start_source: sleepStartMs ? "button" : "auto",   // button = ผู้ใช้กด "เริ่มนอน", auto = ระบบเดาจากช่วงที่มีนิ้ว
     bed_time_th: new Date(start + 7 * 3600_000).toISOString().slice(11, 16),
     wake_time_th: new Date(end + 7 * 3600_000).toISOString().slice(11, 16),
     hours_in_bed: round((end - start) / 3600_000, 2),
@@ -88,7 +102,8 @@ export function summarize(rows: Row[]) {
     temp_avg: round(avg(temps)),
     temp_max: temps.length ? Math.max(...temps) : null,
     hum_avg: round(avg(hums), 0),
-    light_avg: round(avg(env.map((r) => r.light ?? 0)), 0),
+    // KY-018 ค่าดิบยิ่งสูงยิ่งมืด (ทดสอบจริง: เปิดไฟ ~1200-1500, ปิดไฟ ~3900) -> แปลงเป็น % ความสว่าง
+    brightness_pct_avg: round(avg(env.map((r) => 100 * (1 - (r.light ?? 4095) / 4095))), 0),
     noise_events: env.filter((r) => (r.noise_max ?? 0) > NOISE_EVENT).length,
     fan_level_avg: round(avg(env.map((r) => r.fan_level ?? 0)), 0),
     hourly,
@@ -97,7 +112,8 @@ export function summarize(rows: Row[]) {
 
 async function askGemini(stats: object, currentFan: number) {
   const key = process.env.GEMINI_API_KEY;
-  const model = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+  // ลองโมเดลหลักก่อน ถ้าคนใช้เยอะ (503/429) รอแล้วลองใหม่ แล้วค่อยเปลี่ยนไปใช้โมเดลสำรอง
+  const models = [process.env.GEMINI_MODEL || "gemini-3.8-flash", process.env.GEMINI_FALLBACK_MODEL || "gemini-3.5-flash-lite"];
   if (!key) throw new Error("Missing GEMINI_API_KEY");
 
   const prompt = `คุณเป็นผู้ช่วยวิเคราะห์คุณภาพการนอนจากข้อมูลเซนเซอร์ IoT ในห้องนอน
@@ -105,38 +121,62 @@ async function askGemini(stats: object, currentFan: number) {
 ${JSON.stringify(stats)}
 
 ความหมาย: movement = แรงขยับตัว (m/s^2, ยิ่งมากยิ่งกระสับกระส่าย), awakenings = จำนวนครั้งที่หลุดจากเซนเซอร์เกิน 5 นาที,
+brightness_pct_avg = ความสว่างในห้อง 0-100% (0 = มืดสนิท, ห้องเปิดไฟปกติ ~60%; ไม่ใช่หน่วยลักซ์),
 noise_events = เสียงดังกระทันหัน, data_quality = % ของเวลานอนที่เซนเซอร์อ่านค่าได้จริง (ถ้าต่ำ ให้ระบุในสรุปว่าข้อมูลส่วนนั้นไม่ครบ), temp = อุณหภูมิห้อง (°C), fan_level = ความแรงพัดลม 0-100% ที่ใช้คืนนี้ (ตอนนี้ตั้งไว้ ${currentFan}%)
 
 ให้ตอบเป็น JSON:
 - score: คะแนนคุณภาพการนอน 0-100
 - summary: สรุปภาษาไทย 2-3 ประโยค อ้างตัวเลขจริงจากข้อมูล
+  ห้ามเดาหรือแต่งค่าที่ไม่มีในข้อมูล ถ้าค่าใดเป็น null หรือ data_quality ต่ำ ให้บอกตรง ๆ ว่าวัดไม่ได้/ไม่ครบ
 - advice: คำแนะนำภาษาไทย 1-2 ข้อ
 - fan_level_next_night: ระดับพัดลมที่ควรใช้คืนถัดไป 0-100 โดยพิจารณาอุณหภูมิ ความชื้น และการขยับตัวในช่วงที่อากาศร้อน
 - fan_reason: เหตุผลสั้น ๆ ภาษาไทยที่เลือกระดับพัดลมนี้`;
 
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-    body: JSON.stringify({
-      contents: [{ role: "user", parts: [{ text: prompt }] }],
-      generationConfig: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: "OBJECT",
-          properties: {
-            score: { type: "INTEGER" },
-            summary: { type: "STRING" },
-            advice: { type: "STRING" },
-            fan_level_next_night: { type: "INTEGER" },
-            fan_reason: { type: "STRING" },
-          },
-          required: ["score", "summary", "advice", "fan_level_next_night", "fan_reason"],
-        },
-      },
-    }),
+  const body = JSON.stringify({
+    contents: [{ role: "user", parts: [{ text: prompt }] }],
+    generationConfig: GEN_CONFIG,
   });
-  if (!res.ok) throw new Error(`Gemini ${res.status}: ${(await res.text()).slice(0, 300)}`);
-  const data = await res.json();
+  // Vercel Hobby ตัด function ที่ 60 วิ -> ให้เวลาทั้งหมดไม่เกิน ~50 วิ
+  // โมเดลหลักได้ 25 วิ ถ้าช้า/คนใช้เยอะ (503/429) เปลี่ยนไปโมเดลสำรองที่เร็วกว่า
+  const deadline = Date.now() + 50_000;
+  let lastErr = "";
+  for (const model of models) {
+    const budget = Math.min(25_000, deadline - Date.now());
+    if (budget < 5_000) break;
+    try {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+        body,
+        signal: AbortSignal.timeout(budget),
+      });
+      if (res.ok) return parseGemini(await res.json(), model);
+      lastErr = `Gemini ${model} ${res.status}: ${(await res.text()).slice(0, 200)}`;
+      if (res.status !== 503 && res.status !== 429) break;   // error อื่น (เช่น key ผิด) เปลี่ยนโมเดลไม่ช่วย
+    } catch (e) {
+      lastErr = `Gemini ${model}: ${String(e)}`;             // timeout -> ลองโมเดลถัดไป
+    }
+  }
+  throw new Error(lastErr);
+}
+
+const GEN_CONFIG = {
+  responseMimeType: "application/json",
+  responseSchema: {
+    type: "OBJECT",
+    properties: {
+      score: { type: "INTEGER" },
+      summary: { type: "STRING" },
+      advice: { type: "STRING" },
+      fan_level_next_night: { type: "INTEGER" },
+      fan_reason: { type: "STRING" },
+    },
+    required: ["score", "summary", "advice", "fan_level_next_night", "fan_reason"],
+  },
+};
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function parseGemini(data: any, model: string) {
   const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
   if (!text) throw new Error("Gemini returned no text");
   const out = JSON.parse(text);
@@ -153,13 +193,6 @@ noise_events = เสียงดังกระทันหัน, data_quality
 // trigger: "button" (กดค้างที่ gateway), "web" (ปุ่มบนเว็บ), "cron" (สำรอง 14:00)
 export async function analyzeNight(trigger: string, force = false) {
   const now = new Date();
-  const night = nightDateFor(now);
-
-  if (!force) {
-    const { data: existing } = await db().from("sleep_reports").select("id").eq("night_date", night).maybeSingle();
-    if (existing) return { skipped: true, reason: "already analyzed", night };
-  }
-
   const since = new Date(now.getTime() - 14 * 3600_000).toISOString();
   const rows: Row[] = [];
   for (let from = 0; ; from += 1000) {          // Supabase คืนครั้งละไม่เกิน 1000 แถว
@@ -174,10 +207,21 @@ export async function analyzeNight(trigger: string, force = false) {
     if (!data || data.length < 1000) break;
   }
 
-  const stats = summarize(rows);
-  if (!stats) return { skipped: true, reason: "not enough sleep data", night, rows: rows.length };
+  // ถ้ากด "เริ่มนอน" ภายใน 14 ชม. นี้ -> ใช้เวลานั้นเป็นจุดเริ่ม (ตัดช่วงทดสอบก่อนนอนทิ้งแน่นอน)
+  const { data: settings } = await db().from("settings").select("*").eq("id", 1).single();
+  const sleepStartMs = settings?.sleep_start ? new Date(settings.sleep_start).getTime() : null;
+  const useStart = sleepStartMs && sleepStartMs >= new Date(since).getTime() && sleepStartMs <= now.getTime() ? sleepStartMs : null;
+  const summary = summarize(rows, useStart);
+  if (!summary) return { skipped: true, reason: "not enough sleep data", rows: rows.length };
+  // "คืนไหน" นับจากเวลาเข้านอนจริง ไม่ใช่เวลาที่กดปุ่ม (กดหลังเที่ยงก็ยังเป็นคืนเดิม)
+  const { bed_start_ms, ...stats } = summary;
+  const night = nightDateFor(new Date(bed_start_ms));
 
-  const { data: settings } = await db().from("settings").select("ai_fan_level").eq("id", 1).single();
+  if (!force) {
+    const { data: existing } = await db().from("sleep_reports").select("id").eq("night_date", night).maybeSingle();
+    if (existing) return { skipped: true, reason: "already analyzed", night };
+  }
+
   const ai = await askGemini(stats, settings?.ai_fan_level ?? 50);
 
   await db().from("sleep_reports").upsert(

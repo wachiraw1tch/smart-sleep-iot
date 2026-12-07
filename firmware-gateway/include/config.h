@@ -5,7 +5,7 @@
 #pragma once
 
 // เปลี่ยนเลขนี้ก่อนอัปโหลด OTA ตอน demo -> เห็นใน Serial/dashboard ว่าเวอร์ชันใหม่ขึ้นแล้ว (E6)
-#define FW_VERSION   "1.0.1"
+#define FW_VERSION   "1.0.2"
 #define OTA_HOSTNAME "smartsleep-gateway"   // อัปโหลดผ่าน WiFi ที่ smartsleep-gateway.local
 
 // ---------------- ขา (ESP32 WROOM, ฝั่ง EN) ----------------
@@ -29,6 +29,7 @@
 // ---------------- ปุ่ม ----------------
 #define BUTTON_DEBOUNCE_MS 30
 #define BUTTON_HOLD_WAKE_MS 3000   // กดค้าง 3 วิ = "ตื่นแล้ว"
+#define BUTTON_MULTI_GAP_MS 600    // กดสั้น 3 ครั้ง ห่างกันไม่เกิน 0.6 วิ = "เริ่มนอน"
 
 // ---------------- Node ----------------
 #define MAX_NODES          8

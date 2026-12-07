@@ -65,7 +65,7 @@ struct RxItem {               // ของที่ ESP-NOW callback ส่ง�
     bool simulated;
 };
 
-enum EventType : uint8_t { EV_WAKE = 1 };
+enum EventType : uint8_t { EV_WAKE = 1, EV_SLEEP_START = 2 };
 struct GatewayEvent { EventType type; uint32_t ts; };
 
 struct __attribute__((packed)) Record {   // 1 แถวที่จะส่งขึ้น cloud
@@ -147,14 +147,20 @@ void onEspNowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
 
 // =====================================================================
 // Task 5: ปุ่ม — กดเมื่อไหร่ "หยุดพัดลมทันที" / กดค้าง 3 วิ = ตื่นแล้ว / กดสั้นตอนหยุดอยู่ = เปิดกลับ
+//                กดสั้น 3 ครั้งติดกัน = เริ่มนอน (พัดลมกลับไปสถานะเดิมก่อนกด)
 // =====================================================================
 void TaskButton(void *) {
+    uint8_t pressCount = 0;          // นับการกดสั้นที่ติดกัน (ห่างกันไม่เกิน BUTTON_MULTI_GAP_MS)
+    uint32_t lastReleaseMs = 0;
+    bool stoppedBeforeSeq = false;   // สถานะพัดลมก่อนเริ่มกดชุดนี้ -> คืนค่าเมื่อกดครบ 3 ครั้ง
     for (;;) {
         xSemaphoreTake(buttonSem, portMAX_DELAY);          // หลับจนกว่า ISR จะปลุก (ไม่ busy polling)
         vTaskDelay(pdMS_TO_TICKS(BUTTON_DEBOUNCE_MS));
         if (digitalRead(PIN_BUTTON) != LOW) continue;       // สัญญาณรบกวน/ปุ่มเด้ง
 
         bool wasStopped = fanStopped;
+        if (pressCount > 0 && millis() - lastReleaseMs <= BUTTON_MULTI_GAP_MS) pressCount++;
+        else { pressCount = 1; stoppedBeforeSeq = wasStopped; }
         fanStopped = true;
         applyFan(0);                                        // M7: หยุดทันที ไม่รอปล่อยปุ่ม
         Serial.println("[BTN] pressed -> fan STOP");
@@ -170,7 +176,16 @@ void TaskButton(void *) {
             }
             vTaskDelay(pdMS_TO_TICKS(20));
         }
-        if (!wakeSent && wasStopped) {                      // กดสั้นตอนพัดลมหยุดอยู่ = เปิดกลับ
+        lastReleaseMs = millis();
+        if (wakeSent) {
+            pressCount = 0;
+        } else if (pressCount >= 3) {                       // กด 3 ครั้งติดกัน = เริ่มนอน
+            GatewayEvent ev = {EV_SLEEP_START, (uint32_t)time(nullptr)};
+            xQueueSend(eventQueue, &ev, 0);
+            fanStopped = stoppedBeforeSeq;                  // ไม่ให้การกดชุดนี้เปลี่ยนสถานะพัดลม
+            pressCount = 0;
+            Serial.println("[BTN] triple press -> SLEEP START event");
+        } else if (wasStopped) {                            // กดสั้นตอนพัดลมหยุดอยู่ = เปิดกลับ
             fanStopped = false;
             Serial.println("[BTN] short press while stopped -> fan RESUME");
         }
@@ -584,8 +599,8 @@ void setupOta() {
 void TaskCloud(void *) {
     uint32_t lastWifiTry = 0, lastRecord = 0, lastSettings = 0, lastRtcSave = 0;
     bool ntpStarted = false;
-    GatewayEvent pendingWake = {};
-    bool wakePending = false;
+    GatewayEvent pendingWake = {}, pendingSleep = {};
+    bool wakePending = false, sleepPending = false;
 
     for (;;) {
         bool wifiUp = WiFi.status() == WL_CONNECTED;
@@ -629,15 +644,20 @@ void TaskCloud(void *) {
             }
         }
 
-        // ---- เหตุการณ์จากปุ่ม (ตื่นแล้ว) ----
+        // ---- เหตุการณ์จากปุ่ม (ตื่นแล้ว / เริ่มนอน) — เก็บไว้จนส่งสำเร็จ ----
         GatewayEvent ev;
-        if (xQueueReceive(eventQueue, &ev, 0) == pdTRUE && ev.type == EV_WAKE) {
-            pendingWake = ev;
-            wakePending = true;
+        while (xQueueReceive(eventQueue, &ev, 0) == pdTRUE) {
+            if (ev.type == EV_WAKE) { pendingWake = ev; wakePending = true; }
+            else if (ev.type == EV_SLEEP_START) { pendingSleep = ev; sleepPending = true; }
         }
 
         if (wifiUp && cloudEnabled()) {
             if ((int32_t)(millis() - uploadRetryAt) >= 0) uploadBuffered();
+            if (sleepPending) {                           // ส่ง "เริ่มนอน" พร้อมเวลาที่กดจริง
+                String body = String("{\"ts\":") + pendingSleep.ts + "}";
+                int code = httpsRequest("POST", "/api/sleep-start", body, nullptr);
+                if (code >= 200 && code < 300) sleepPending = false;
+            }
             if (wakePending) {                            // ส่ง "ตื่นแล้ว" -> server เรียก AI วิเคราะห์ทั้งคืน
                 String body = String("{\"ts\":") + pendingWake.ts + "}";
                 int code = httpsRequest("POST", "/api/wake", body, nullptr);
