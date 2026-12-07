@@ -207,7 +207,7 @@ void sendAck(const uint8_t *mac, uint8_t nodeId, uint16_t seq) {
         peer.encrypt = false;
         esp_now_add_peer(&peer);
     }
-    AckPacket ack = {PKT_ACK, nodeId, seq};
+    AckPacket ack = {PKT_ACK, nodeId, seq, (uint8_t)WiFi.channel()};
     esp_now_send(mac, (const uint8_t *)&ack, sizeof(ack));
 }
 
@@ -469,6 +469,7 @@ void recordToJson(const Record &r, JsonObject o) {
 
 void addStatus(JsonObject s) {
     s["fw"] = FW_VERSION;
+    s["ip"] = WiFi.localIP().toString();   // ให้ tools/ota.cmd รู้ว่าต้องอัป OTA ไปที่ไหน (IP เปลี่ยนตาม WiFi/hotspot)
     s["uptime_s"] = millis() / 1000;
     s["buffered"] = recCount;
     s["dropped"] = recDropped;

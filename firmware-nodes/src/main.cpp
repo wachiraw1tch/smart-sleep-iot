@@ -13,6 +13,7 @@
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
+#include <Preferences.h>
 #include <Adafruit_MPU6050.h>
 #include <MAX30105.h>
 #include <heartRate.h>
@@ -45,6 +46,7 @@ uint32_t moveCount = 0;
 // ---------------- ESP-NOW ----------------
 volatile uint16_t ackedSeq = 0;   // seq ล่าสุดที่ gateway ตอบ ACK (เขียนใน callback)
 volatile bool ackReceived = false;
+volatile uint8_t ackChannel = 0;  // channel ที่ gateway บอกมาใน ACK (0 = ยังไม่รู้)
 uint16_t seq = 0;
 uint8_t consecutiveFails = 0;
 uint8_t currentChannel = 1;
@@ -186,10 +188,11 @@ void checkSensors() {
 // =====================================================================
 // callback รันใน WiFi task -> ทำงานให้สั้นที่สุด แค่จดว่าได้ ACK seq ไหน
 void onEspNowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
-    if (len != sizeof(AckPacket)) return;
+    if (len < 4) return;                          // ACK แบบเก่า 4 ไบต์ / แบบใหม่มี channel ต่อท้าย
     const AckPacket *ack = (const AckPacket *)data;
     if (ack->type != PKT_ACK || ack->node_id != NODE_ID) return;
     ackedSeq = ack->seq;
+    if (len >= (int)sizeof(AckPacket)) ackChannel = ack->channel;
     ackReceived = true;
 }
 
@@ -200,7 +203,21 @@ bool waitForAck(uint16_t s) {
         sampleHeart();        // ระหว่างรอ ACK ยังอ่านหัวใจต่อ ไม่ให้พลาดจังหวะ
         delay(1);
     }
-    return false;
+    return ackReceived && ackedSeq == s;   // เช็คอีกรอบ เผื่อ ACK มาถึงตอน sampleHeart ทำงานอยู่
+}
+
+// gateway บอก channel จริงมาใน ACK -> ถ้าไม่ตรงกับที่ใช้อยู่ ย้ายตามทันทีและจำลง flash
+// (สแกนอาจเจอ ch ข้างเคียงที่คลื่นเหลื่อมกัน: ส่งถึงบ้างแต่ ACK หายบ่อย -> ส่งซ้ำเยอะ)
+void followGatewayChannel() {
+    uint8_t ch = ackChannel;
+    if (ch < 1 || ch > 13 || ch == currentChannel) return;
+    Serial.printf("[ESPNOW] gateway is on channel %u (was %u) -> switch\n", ch, currentChannel);
+    currentChannel = ch;
+    esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+    Preferences prefs;
+    prefs.begin("node", false);
+    prefs.putUChar("ch", ch);
+    prefs.end();
 }
 
 // ส่ง 1 ข้อความ + retry สูงสุด MAX_RETRIES ครั้ง (E4)
@@ -226,6 +243,7 @@ bool scanForGateway(NodeDataPacket &pkt) {
         if (waitForAck(pkt.seq)) {
             currentChannel = ch;
             Serial.printf("[ESPNOW] gateway found on channel %u\n", ch);
+            followGatewayChannel();
             return true;
         }
     }
@@ -235,6 +253,11 @@ bool scanForGateway(NodeDataPacket &pkt) {
 }
 
 void setupEspNow() {
+    Preferences prefs;                       // เริ่มที่ channel ที่จำไว้ครั้งก่อน ไม่ต้องเดาเป็น ch 1 ทุกครั้งที่เปิดเครื่อง
+    prefs.begin("node", true);
+    uint8_t saved = prefs.getUChar("ch", 1);
+    prefs.end();
+    if (saved >= 1 && saved <= 13) currentChannel = saved;
     WiFi.mode(WIFI_STA);
     WiFi.disconnect();
     esp_wifi_set_channel(currentChannel, WIFI_SECOND_CHAN_NONE);
@@ -315,6 +338,7 @@ void loop() {
         consecutiveFails = 0;
     }
     if (ok) {
+        followGatewayChannel();
         delivered++;
         consecutiveFails = 0;
     }
