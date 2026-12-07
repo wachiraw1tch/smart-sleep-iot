@@ -93,6 +93,7 @@ volatile uint8_t fanLevel = 0;         // ระดับที่ใช้อ�
 uint8_t aiFanLevel = DEFAULT_AI_FAN_LEVEL;  // ค่าที่ AI ตั้งให้คืนนี้ (จาก cloud)
 uint8_t manualFanLevel = 0;            // ค่าจากแถบเลื่อนบนเว็บ
 bool manualMode = false;
+volatile bool sleepSession = false;    // อยู่ในช่วงนอน (กดเริ่มนอนแล้ว ยังไม่กดตื่น) — จาก server หรือปุ่มที่เครื่อง
 uint32_t lastStopCmd = 0;              // ตัวนับคำสั่งหยุดจากเว็บ (กันสั่งซ้ำ)
 uint32_t fanOnSinceMs = 0;
 
@@ -172,6 +173,7 @@ void TaskButton(void *) {
                 GatewayEvent ev = {EV_WAKE, (uint32_t)time(nullptr)};
                 xQueueSend(eventQueue, &ev, 0);
                 wakeSent = true;
+                sleepSession = false;                       // ตื่นแล้ว -> จบช่วงนอนทันที ไม่ต้องรอ server
                 Serial.println("[BTN] hold 3s -> WAKE event");
             }
             vTaskDelay(pdMS_TO_TICKS(20));
@@ -183,6 +185,7 @@ void TaskButton(void *) {
             GatewayEvent ev = {EV_SLEEP_START, (uint32_t)time(nullptr)};
             xQueueSend(eventQueue, &ev, 0);
             fanStopped = stoppedBeforeSeq;                  // ไม่ให้การกดชุดนี้เปลี่ยนสถานะพัดลม
+            sleepSession = true;                            // เริ่มช่วงนอนทันที แม้เน็ตยังไม่ส่ง
             pressCount = 0;
             Serial.println("[BTN] triple press -> SLEEP START event");
         } else if (wasStopped) {                            // กดสั้นตอนพัดลมหยุดอยู่ = เปิดกลับ
@@ -268,7 +271,8 @@ void TaskControl(void *) {
                 for (auto &n : nodes)
                     if (n.used && !n.simulated && n.lastFingerMs > lastSleeper) lastSleeper = n.lastFingerMs;
                 xSemaphoreGive(nodesMutex);
-                bool sleeper = lastSleeper && millis() - lastSleeper < NO_SLEEPER_OFF_MS;
+                // มีคนนอน = เห็นนิ้วบนเซนเซอร์ใน 10 นาทีล่าสุด หรือ อยู่ในช่วงนอน (กันพัดลมดับเมื่อเซนเซอร์หลุดจากนิ้วกลางดึก)
+                bool sleeper = sleepSession || (lastSleeper && millis() - lastSleeper < NO_SLEEPER_OFF_MS);
                 target = sleeper ? aiFanLevel : 0;
             }
             if (fanLevel > 0 && millis() - fanOnSinceMs > FAN_MAX_RUNTIME_MS) {
@@ -541,6 +545,7 @@ void pollSettings() {
     manualMode = doc["mode"] == "manual";
     manualFanLevel = constrain((int)(doc["fan_level"] | 0), 0, 100);
     aiFanLevel = constrain((int)(doc["ai_fan_level"] | DEFAULT_AI_FAN_LEVEL), 0, 100);
+    sleepSession = doc["sleeping"] | false;
     // stop_cmd / resume_cmd ใช้เลขลำดับร่วมกัน: ช่องที่เลขมากกว่า = คำสั่งล่าสุดจากเว็บ
     uint32_t stopCmd = doc["stop_cmd"] | 0;
     uint32_t resumeCmd = doc["resume_cmd"] | 0;
@@ -601,6 +606,8 @@ void TaskCloud(void *) {
     bool ntpStarted = false;
     GatewayEvent pendingWake = {}, pendingSleep = {};
     bool wakePending = false, sleepPending = false;
+    uint32_t eventRetryAt = 0;      // ส่งเหตุการณ์ไม่สำเร็จ -> รอ 30 วิ ค่อยลองใหม่ (ไม่ยิง server รัว ๆ)
+    uint8_t eventTries = 0;
 
     for (;;) {
         bool wifiUp = WiFi.status() == WL_CONNECTED;
@@ -649,21 +656,29 @@ void TaskCloud(void *) {
         while (xQueueReceive(eventQueue, &ev, 0) == pdTRUE) {
             if (ev.type == EV_WAKE) { pendingWake = ev; wakePending = true; }
             else if (ev.type == EV_SLEEP_START) { pendingSleep = ev; sleepPending = true; }
+            eventRetryAt = millis();
+            eventTries = 0;
         }
 
         if (wifiUp && cloudEnabled()) {
             if ((int32_t)(millis() - uploadRetryAt) >= 0) uploadBuffered();
-            if (sleepPending) {                           // ส่ง "เริ่มนอน" พร้อมเวลาที่กดจริง
-                String body = String("{\"ts\":") + pendingSleep.ts + "}";
-                int code = httpsRequest("POST", "/api/sleep-start", body, nullptr);
-                if (code >= 200 && code < 300) sleepPending = false;
+            // ส่งเหตุการณ์จากปุ่ม (เก็บไว้จนส่งสำเร็จ, เว้น 30 วิ ต่อครั้ง, ยอมแพ้หลัง 20 ครั้ง ≈ 10 นาที)
+            if ((sleepPending || wakePending) && (int32_t)(millis() - eventRetryAt) >= 0) {
+                bool isSleep = sleepPending && (!wakePending || pendingSleep.ts <= pendingWake.ts);   // ส่งตามลำดับที่กดจริง
+                const GatewayEvent &e = isSleep ? pendingSleep : pendingWake;
+                String body = String("{\"ts\":") + e.ts + "}";
+                int code = httpsRequest("POST", isSleep ? "/api/sleep-start" : "/api/wake", body, nullptr);
+                Serial.printf("[CLOUD] %s -> %d\n", isSleep ? "sleep-start" : "wake", code);
+                if ((code >= 200 && code < 300) || ++eventTries >= 20) {
+                    if (isSleep) sleepPending = false; else wakePending = false;
+                    eventTries = 0;
+                    eventRetryAt = millis();
+                } else {
+                    eventRetryAt = millis() + 30000;
+                }
             }
-            if (wakePending) {                            // ส่ง "ตื่นแล้ว" -> server เรียก AI วิเคราะห์ทั้งคืน
-                String body = String("{\"ts\":") + pendingWake.ts + "}";
-                int code = httpsRequest("POST", "/api/wake", body, nullptr);
-                if (code >= 200 && code < 300) wakePending = false;   // ไม่สำเร็จ -> เก็บไว้ส่งรอบหน้า
-            }
-            if (millis() - lastSettings > SETTINGS_POLL_MS) {
+            // ระหว่างยังส่งเหตุการณ์ไม่สำเร็จ ไม่อ่าน settings (ค่า sleeping จาก server ยังเก่า จะทับค่าจากปุ่ม)
+            if (!sleepPending && !wakePending && millis() - lastSettings > SETTINGS_POLL_MS) {
                 lastSettings = millis();
                 pollSettings();
             }

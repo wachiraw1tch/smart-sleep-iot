@@ -5,7 +5,7 @@
 #pragma once
 
 // เปลี่ยนเลขนี้ก่อนอัปโหลด OTA ตอน demo -> เห็นใน Serial/dashboard ว่าเวอร์ชันใหม่ขึ้นแล้ว (E6)
-#define FW_VERSION   "1.0.2"
+#define FW_VERSION   "1.0.3"
 #define OTA_HOSTNAME "smartsleep-gateway"   // อัปโหลดผ่าน WiFi ที่ smartsleep-gateway.local
 
 // ---------------- ขา (ESP32 WROOM, ฝั่ง EN) ----------------

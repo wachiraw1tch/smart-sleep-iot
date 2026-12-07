@@ -193,13 +193,19 @@ function parseGemini(data: any, model: string) {
 // trigger: "button" (กดค้างที่ gateway), "web" (ปุ่มบนเว็บ), "cron" (สำรอง 14:00)
 export async function analyzeNight(trigger: string, force = false) {
   const now = new Date();
-  const since = new Date(now.getTime() - 14 * 3600_000).toISOString();
+  // ถ้ากด "เริ่มนอน" ภายใน 24 ชม. -> ใช้ข้อมูลตั้งแต่ตอนนั้น (แม้ไม่กด "ตื่นแล้ว" แล้ว cron มาวิเคราะห์ตอนบ่าย ก็ยังได้ทั้งคืน)
+  // ถ้าไม่ได้กด -> ใช้ 14 ชม. ล่าสุด แล้วให้ระบบเดาช่วงนอนเอง
+  const { data: settings } = await db().from("settings").select("*").eq("id", 1).single();
+  const sleepStartMs = settings?.sleep_start ? new Date(settings.sleep_start).getTime() : null;
+  const useStart = sleepStartMs && sleepStartMs >= now.getTime() - 24 * 3600_000 && sleepStartMs <= now.getTime() ? sleepStartMs : null;
+  const since = new Date(useStart ?? now.getTime() - 14 * 3600_000).toISOString();
   const rows: Row[] = [];
   for (let from = 0; ; from += 1000) {          // Supabase คืนครั้งละไม่เกิน 1000 แถว
     const { data, error } = await db()
       .from("telemetry")
       .select("received_at,device_ts,node_id,simulated,max_ok,mpu_ok,hr,finger,move_avg,move_max,temp,hum,light,noise_avg,noise_max,fan_level")
       .gte("received_at", since)
+      .eq("simulated", false)                    // node จำลองไม่เกี่ยวกับการนอนจริง
       .order("received_at")
       .range(from, from + 999);
     if (error) throw error;
@@ -207,10 +213,6 @@ export async function analyzeNight(trigger: string, force = false) {
     if (!data || data.length < 1000) break;
   }
 
-  // ถ้ากด "เริ่มนอน" ภายใน 14 ชม. นี้ -> ใช้เวลานั้นเป็นจุดเริ่ม (ตัดช่วงทดสอบก่อนนอนทิ้งแน่นอน)
-  const { data: settings } = await db().from("settings").select("*").eq("id", 1).single();
-  const sleepStartMs = settings?.sleep_start ? new Date(settings.sleep_start).getTime() : null;
-  const useStart = sleepStartMs && sleepStartMs >= new Date(since).getTime() && sleepStartMs <= now.getTime() ? sleepStartMs : null;
   const summary = summarize(rows, useStart);
   if (!summary) return { skipped: true, reason: "not enough sleep data", rows: rows.length };
   // "คืนไหน" นับจากเวลาเข้านอนจริง ไม่ใช่เวลาที่กดปุ่ม (กดหลังเที่ยงก็ยังเป็นคืนเดิม)
@@ -247,4 +249,46 @@ export async function analyzeNight(trigger: string, force = false) {
   );
 
   return { night, score: ai.score, fan: ai.fan, summary: ai.summary };
+}
+
+// ---------------------------------------------------------------------
+// สถานะ "กำลังนอน" ฝั่ง server (ใช้ตาราง alerts เก็บเวลาแบบ key -> เวลา ไม่ต้องเพิ่มคอลัมน์)
+//   sleeping = กด "เริ่มนอน" ภายใน 12 ชม. และยังไม่ได้กด "ตื่นแล้ว" หลังจากนั้น
+// gateway ใช้ค่านี้: ถ้ายังนอนอยู่ พัดลมโหมด auto ทำงานต่อแม้เซนเซอร์นิ้วหลุดกลางดึก
+// ---------------------------------------------------------------------
+async function getStamp(key: string): Promise<number | null> {
+  const { data } = await db().from("alerts").select("last_sent").eq("key", key).maybeSingle();
+  return data ? new Date(data.last_sent).getTime() : null;
+}
+async function setStamp(key: string, at = new Date()) {
+  await db().from("alerts").upsert({ key, last_sent: at.toISOString() });
+}
+
+export const markWake = () => setStamp("last-wake");
+
+export async function isSleeping(sleepStart: string | null | undefined): Promise<boolean> {
+  if (!sleepStart) return false;
+  const start = new Date(sleepStart).getTime();
+  if (Date.now() - start > 12 * 3600_000) return false;
+  const wake = await getStamp("last-wake");
+  return !wake || wake < start;
+}
+
+// วิเคราะห์แบบมีตัวล็อก (กันกดปุ่มที่เครื่อง + บนเว็บพร้อมกัน แล้วเรียก AI ซ้อนกัน 2 รอบ)
+// และแจ้ง Discord เมื่อวิเคราะห์ไม่ได้ — ปุ่มที่ gateway ไม่มีจอ ผู้ใช้ต้องรู้ผลจาก Discord
+export async function analyzeAndReport(trigger: string, force = false) {
+  const lock = await getStamp("analyze-lock");
+  if (lock && Date.now() - lock < 90_000) return { skipped: true, reason: "analysis already running" };
+  await setStamp("analyze-lock");
+  try {
+    const res = await analyzeNight(trigger, force);
+    if ("skipped" in res && res.reason === "not enough sleep data" && trigger !== "web")
+      await notify("😴 วิเคราะห์การนอนไม่ได้: ข้อมูลการนอนไม่พอ (เซนเซอร์อาจไม่ได้สวม/หลุดทั้งคืน)", "skip-nodata", 60);
+    return res;
+  } catch (e) {
+    await notify(`⚠️ AI วิเคราะห์การนอนไม่สำเร็จ (${String(e).slice(0, 150)}) — ระบบจะลองใหม่ตอน 14:00 หรือกด "วิเคราะห์ใหม่" บนเว็บ`, "analyze-error", 30);
+    throw e;
+  } finally {
+    await db().from("alerts").delete().eq("key", "analyze-lock");
+  }
 }

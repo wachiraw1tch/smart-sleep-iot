@@ -1,7 +1,7 @@
 // POST /api/control — ปุ่มบนเว็บ (ของเราหรือของเพื่อน)
 // body: { action: "stop" | "resume" | "mode" | "fan_level" | "wake" | "rating" | "sleep_start" | "test_alert", value?: ... }
 import { db, nightDateFor, withCors, CORS_HEADERS, notify } from "@/lib/server";
-import { analyzeNight } from "@/lib/analyze";
+import { analyzeAndReport, markWake } from "@/lib/analyze";
 
 export const maxDuration = 60; // Vercel Hobby สูงสุด 60 วิ
 
@@ -48,7 +48,8 @@ async function handle(req: Request): Promise<Response> {
     }
     case "wake":
       try {
-        return Response.json(await analyzeNight("web", value === "force"));
+        if (value !== "force") await markWake();   // "วิเคราะห์ใหม่" ไม่นับเป็นการตื่น
+        return Response.json(await analyzeAndReport("web", value === "force"));
       } catch (e) {
         return Response.json({ error: String(e) }, { status: 500 });
       }
