@@ -31,9 +31,10 @@ const NOISE_EVENT = 600;  // peak-to-peak: เสียงดังกระท�
 const avg = (a: number[]) => (a.length ? a.reduce((s, x) => s + x, 0) / a.length : null);
 const round = (x: number | null, d = 1) => (x == null ? null : Math.round(x * 10 ** d) / 10 ** d);
 
-// สรุปสถิติจากข้อมูลดิบ 14 ชม. ล่าสุด (เฉพาะช่วงที่มีคนนอน = finger)
+// สรุปสถิติจากข้อมูลดิบ 24 ชม. ล่าสุด (เฉพาะช่วงที่มีคนนอน = finger)
 // sleepStartMs = เวลากดปุ่ม "เริ่มนอน" (ถ้ามี) -> ใช้ข้อมูลตั้งแต่ตอนนั้นทั้งหมด ไม่ต้องเดาช่วงนอน
-export function summarize(allRows: Row[], sleepStartMs?: number | null) {
+// wakeMs = เวลากดปุ่ม "ตื่นแล้ว" ล่าสุด (ถ้ามี) -> ตัดข้อมูลหลังกดตื่นทิ้ง (ถอดเซนเซอร์แล้ววางทับผ้าห่ม IR ยังสะท้อน = นิ้วหลอก)
+export function summarize(allRows: Row[], sleepStartMs?: number | null, wakeMs?: number | null) {
   const t = (r: Row) => new Date(r.device_ts ?? r.received_at).getTime();
   const rows = sleepStartMs ? allRows.filter((r) => t(r) >= sleepStartMs) : allRows;
   const real = rows.filter((r) => !r.simulated && r.node_id !== 0);
@@ -49,7 +50,9 @@ export function summarize(allRows: Row[], sleepStartMs?: number | null) {
     else segments.push([r]);
   }
   const span = (s: Row[]) => t(s[s.length - 1]) - t(s[0]);
-  const asleep = sleepStartMs ? withFinger : segments.reduce((a, b) => (span(b) > span(a) ? b : a));
+  let asleep = sleepStartMs ? withFinger : segments.reduce((a, b) => (span(b) > span(a) ? b : a));
+  // ใช้เวลากดตื่นเฉพาะเมื่อกดหลังเริ่มนอนของรอบนี้ (ถ้าเป็นการกดตื่นของรอบก่อน ไม่ต้องสนใจ)
+  if (wakeMs && wakeMs > t(asleep[0])) asleep = asleep.filter((r) => t(r) <= wakeMs);
   if (asleep.length < 10) return null;
   const start = t(asleep[0]);
   const end = t(asleep[asleep.length - 1]);
@@ -194,11 +197,11 @@ function parseGemini(data: any, model: string) {
 export async function analyzeNight(trigger: string, force = false) {
   const now = new Date();
   // ถ้ากด "เริ่มนอน" ภายใน 24 ชม. -> ใช้ข้อมูลตั้งแต่ตอนนั้น (แม้ไม่กด "ตื่นแล้ว" แล้ว cron มาวิเคราะห์ตอนบ่าย ก็ยังได้ทั้งคืน)
-  // ถ้าไม่ได้กด -> ใช้ 14 ชม. ล่าสุด แล้วให้ระบบเดาช่วงนอนเอง
+  // ถ้าไม่ได้กด -> ใช้ 24 ชม. ล่าสุด แล้วเลือกช่วงนอนที่ยาวที่สุด (14 ชม. ไม่พอถ้ากดวิเคราะห์ใหม่ตอนเย็น)
   const { data: settings } = await db().from("settings").select("*").eq("id", 1).single();
   const sleepStartMs = settings?.sleep_start ? new Date(settings.sleep_start).getTime() : null;
   const useStart = sleepStartMs && sleepStartMs >= now.getTime() - 24 * 3600_000 && sleepStartMs <= now.getTime() ? sleepStartMs : null;
-  const since = new Date(useStart ?? now.getTime() - 14 * 3600_000).toISOString();
+  const since = new Date(useStart ?? now.getTime() - 24 * 3600_000).toISOString();
   const rows: Row[] = [];
   for (let from = 0; ; from += 1000) {          // Supabase คืนครั้งละไม่เกิน 1000 แถว
     const { data, error } = await db()
@@ -213,7 +216,7 @@ export async function analyzeNight(trigger: string, force = false) {
     if (!data || data.length < 1000) break;
   }
 
-  const summary = summarize(rows, useStart);
+  const summary = summarize(rows, useStart, await getStamp("last-wake"));
   if (!summary) return { skipped: true, reason: "not enough sleep data", rows: rows.length };
   // "คืนไหน" นับจากเวลาเข้านอนจริง ไม่ใช่เวลาที่กดปุ่ม (กดหลังเที่ยงก็ยังเป็นคืนเดิม)
   const { bed_start_ms, ...stats } = summary;
